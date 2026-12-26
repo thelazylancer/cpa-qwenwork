@@ -413,3 +413,128 @@ func TestAnthropicSSETranslator(t *testing.T) {
 		t.Fatalf("expected final chunk + [DONE], got %d chunks", len(chunks3))
 	}
 }
+
+func TestMultiAccountPoolListPatchTransferAndPerAccountGuard(t *testing.T) {
+	saved := map[string]json.RawMessage{
+		"qwenwork-intl-u1.json": json.RawMessage(`{"type":"qwenwork-intl","uid":"u1","account_id":"qwenwork-intl-u1","label":"acct-a","token":"tok_a","origin":"https://gateway.qwenwork.ai","priority":4,"proxy_url":"http://network-proxy:7924"}`),
+		"qwenwork-intl-u2.json": json.RawMessage(`{"type":"qwenwork-intl","uid":"u2","account_id":"qwenwork-intl-u2","label":"acct-b","token":"tok_b","origin":"https://gateway.qwenwork.ai","priority":3}`),
+	}
+
+	svc := newMockService(t, func(method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Marshal(map[string]any{
+				"files": []map[string]any{
+					{"auth_index": "idx1", "name": "qwenwork-intl-u1.json", "provider": ProviderIntl, "label": "acct-a", "status": "active"},
+					{"auth_index": "idx2", "name": "qwenwork-intl-u2.json", "provider": ProviderIntl, "label": "acct-b", "status": "active"},
+					{"auth_index": "idx_other", "name": "workbuddy-x.json", "provider": "workbuddy", "label": "other"},
+				},
+			})
+		case pluginabi.MethodHostAuthGet:
+			b, _ := json.Marshal(payload)
+			var r struct {
+				AuthIndex string `json:"auth_index"`
+			}
+			_ = json.Unmarshal(b, &r)
+			name := "qwenwork-intl-u1.json"
+			if r.AuthIndex == "idx2" {
+				name = "qwenwork-intl-u2.json"
+			}
+			return json.Marshal(map[string]any{
+				"auth_index": r.AuthIndex,
+				"name":       name,
+				"json":       saved[name],
+			})
+		case pluginabi.MethodHostAuthSave:
+			b, _ := json.Marshal(payload)
+			var r struct {
+				Name string          `json:"name"`
+				JSON json.RawMessage `json:"json"`
+			}
+			_ = json.Unmarshal(b, &r)
+			saved[r.Name] = r.JSON
+			return json.RawMessage(`{"status":"ok"}`), nil
+		case pluginabi.MethodHostHTTPDo:
+			b, _ := json.Marshal(payload)
+			var wrap struct {
+				Request pluginapi.HTTPRequest `json:"request"`
+			}
+			_ = json.Unmarshal(b, &wrap)
+			switch {
+			case strings.Contains(wrap.Request.URL, "/account-context"):
+				return json.Marshal(pluginapi.HTTPResponse{
+					StatusCode: http.StatusOK,
+					Body:       []byte(`{"data":{"user":{"is_biz":false},"plan":{"name":"Free"},"quota":{"remaining":500.2,"exceeded":false}}}`),
+				})
+			case strings.Contains(wrap.Request.URL, walletsPath):
+				return json.Marshal(pluginapi.HTTPResponse{
+					StatusCode: http.StatusOK,
+					Body:       []byte(`{"data":{"active_wallets":{"wallets":[{"balance":0.2,"valid_to":"2026-12-27T00:00:00+08:00"},{"balance":500,"valid_to":"2027-03-26T18:00:00+08:00"}]},"daily_credits":{"total_balance":0.2},"longterm_credits":{"total_balance":500},"monthly_credits":{"total_balance":0}}}`),
+				})
+			default:
+				return json.Marshal(pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{}`)})
+			}
+		default:
+			t.Fatalf("unexpected RPC method: %s", method)
+			return nil, nil
+		}
+	})
+
+	// 1. Refresh all wallets concurrently
+	refResp, err := svc.handleManagement(pluginapi.ManagementRequest{Method: "POST", Path: routeWalletsRefresh}, "cb-ref")
+	if err != nil || refResp.StatusCode != http.StatusOK || !strings.Contains(string(refResp.Body), `"refreshed":2`) {
+		t.Fatalf("refresh all wallets failed: status=%d body=%s err=%v", refResp.StatusCode, string(refResp.Body), err)
+	}
+
+	// 2. Dashboard lists both accounts (ignoring non-QwenWork workbuddy entry) with aggregated pool credits
+	dashResp, err := svc.handleManagement(pluginapi.ManagementRequest{Method: "GET", Path: routeDashboard}, "")
+	if err != nil || dashResp.StatusCode != http.StatusOK {
+		t.Fatalf("dashboard failed: %v", err)
+	}
+	var dash struct {
+		AccountCount int               `json:"account_count"`
+		SumLongterm  float64           `json:"sum_longterm"`
+		Accounts     []PoolAccountView `json:"accounts"`
+	}
+	if err := json.Unmarshal(dashResp.Body, &dash); err != nil {
+		t.Fatalf("unmarshal dashboard: %v", err)
+	}
+	if dash.AccountCount != 2 || dash.SumLongterm != 1000 {
+		t.Fatalf("expected 2 accounts with 1000 total longterm credits, got count=%d sum_long=%.2f", dash.AccountCount, dash.SumLongterm)
+	}
+
+	// 3. Patch account priority, proxy_url, and per-account daily protection override (burn long-term on u2 while global guard is ON)
+	cfg := DefaultRuntimeConfig()
+	cfg.DailyCreditProtection = true
+	cfg.DailyCreditReserve = 1.0
+	_ = svc.saveRuntimeConfig(cfg)
+
+	patchBody := []byte(`{"auth_index":"idx2","account_key":"qwenwork-intl-u2","priority":5,"proxy_url":"http://network-proxy:7915","policy":{"daily_credit_protection":false}}`)
+	pResp, err := svc.handleManagement(pluginapi.ManagementRequest{Method: "POST", Path: routeAccountPatch, Body: patchBody}, "")
+	if err != nil || pResp.StatusCode != http.StatusOK {
+		t.Fatalf("account patch failed: status=%d body=%s err=%v", pResp.StatusCode, string(pResp.Body), err)
+	}
+	if !strings.Contains(string(saved["qwenwork-intl-u2.json"]), "http://network-proxy:7915") {
+		t.Fatalf("expected updated proxy_url persisted via host.auth.save, got %s", string(saved["qwenwork-intl-u2.json"]))
+	}
+
+	// Verify u1 is blocked by global daily guard, while u2 bypasses it due to per-account override!
+	c1, _ := svc.resolveCredential(saved["qwenwork-intl-u1.json"], ProviderIntl)
+	c2, _ := svc.resolveCredential(saved["qwenwork-intl-u2.json"], ProviderIntl)
+	if blocked1, _, _ := svc.checkDailyCreditProtection("cb1", c1); !blocked1 {
+		t.Fatalf("expected u1 to be blocked by global daily guard")
+	}
+	if blocked2, _, _ := svc.checkDailyCreditProtection("cb2", c2); blocked2 {
+		t.Fatalf("expected u2 to bypass daily guard via per-account override")
+	}
+
+	// 4. Export & import transfer bundle
+	expResp, err := svc.handleManagement(pluginapi.ManagementRequest{Method: "POST", Path: routeTransferExport, Body: []byte(`{}`)}, "")
+	if err != nil || expResp.StatusCode != http.StatusOK || !strings.Contains(string(expResp.Body), `"count":2`) {
+		t.Fatalf("transfer export failed: status=%d body=%s", expResp.StatusCode, string(expResp.Body))
+	}
+	impResp, err := svc.handleManagement(pluginapi.ManagementRequest{Method: "POST", Path: routeTransferImport, Body: expResp.Body}, "")
+	if err != nil || impResp.StatusCode != http.StatusOK || !strings.Contains(string(impResp.Body), `"imported":2`) {
+		t.Fatalf("transfer import failed: status=%d body=%s", impResp.StatusCode, string(impResp.Body))
+	}
+}

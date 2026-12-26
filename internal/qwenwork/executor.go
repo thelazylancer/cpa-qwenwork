@@ -189,7 +189,7 @@ func (s *Service) prepareExecution(req executorRPCRequest, stream bool) (prepare
 
 	// Build candidate chain (primary + optional account-level fallback models)
 	candidates := []string{primaryUpstream}
-	if cfg.FallbackEnabled {
+	if cfg.effectiveFallbackEnabled(cred.accountKey()) {
 		for _, fb := range cfg.FallbackModels {
 			if fb != "" && fb != primaryUpstream {
 				candidates = append(candidates, fb)

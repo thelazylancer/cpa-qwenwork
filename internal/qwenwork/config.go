@@ -27,18 +27,26 @@ type YAMLConfig struct {
 	ModelEfforts          map[string]string `yaml:"model_efforts"`
 }
 
+// AccountPolicy allows overriding global strategy on a per-account basis.
+type AccountPolicy struct {
+	DailyCreditProtection *bool    `json:"daily_credit_protection,omitempty"`
+	DailyCreditReserve    *float64 `json:"daily_credit_reserve,omitempty"`
+	FallbackEnabled       *bool    `json:"fallback_enabled,omitempty"`
+}
+
 // RuntimeConfig holds live mutable settings configurable from the CPAMP panel and persisted to disk.
 type RuntimeConfig struct {
-	ModelPrefix           string            `json:"model_prefix"`
-	BaseURL               string            `json:"base_url"`
-	AllowedHosts          []string          `json:"allowed_hosts"`
-	ModelAliases          map[string]string `json:"model_aliases"`
-	DisabledModels        []string          `json:"disabled_models"`
-	DailyCreditProtection bool              `json:"daily_credit_protection"`
-	DailyCreditReserve    float64           `json:"daily_credit_reserve"`
-	FallbackEnabled       bool              `json:"fallback_enabled"`
-	FallbackModels        []string          `json:"fallback_models"`
-	ModelEfforts          map[string]string `json:"model_efforts"`
+	ModelPrefix           string                   `json:"model_prefix"`
+	BaseURL               string                   `json:"base_url"`
+	AllowedHosts          []string                 `json:"allowed_hosts"`
+	ModelAliases          map[string]string        `json:"model_aliases"`
+	DisabledModels        []string                 `json:"disabled_models"`
+	DailyCreditProtection bool                     `json:"daily_credit_protection"`
+	DailyCreditReserve    float64                  `json:"daily_credit_reserve"`
+	FallbackEnabled       bool                     `json:"fallback_enabled"`
+	FallbackModels        []string                 `json:"fallback_models"`
+	ModelEfforts          map[string]string        `json:"model_efforts"`
+	AccountOverrides      map[string]AccountPolicy `json:"account_overrides,omitempty"`
 }
 
 // DefaultRuntimeConfig returns sane defaults ready for immediate out-of-the-box usage.
@@ -54,6 +62,7 @@ func DefaultRuntimeConfig() RuntimeConfig {
 		FallbackEnabled:       false,
 		FallbackModels:        []string{},
 		ModelEfforts:          map[string]string{},
+		AccountOverrides:      map[string]AccountPolicy{},
 	}
 }
 
@@ -108,6 +117,19 @@ func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
 		}
 	}
 	cfg.ModelEfforts = cleanEfforts
+
+	cleanOverrides := make(map[string]AccountPolicy, len(cfg.AccountOverrides))
+	for k, ov := range cfg.AccountOverrides {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if ov.DailyCreditProtection == nil && ov.DailyCreditReserve == nil && ov.FallbackEnabled == nil {
+			continue
+		}
+		cleanOverrides[k] = ov
+	}
+	cfg.AccountOverrides = cleanOverrides
 	return cfg
 }
 
@@ -229,5 +251,32 @@ func (s *Service) getConfig() RuntimeConfig {
 	for k, v := range s.cfg.ModelEfforts {
 		cp.ModelEfforts[k] = v
 	}
+	cp.AccountOverrides = make(map[string]AccountPolicy, len(s.cfg.AccountOverrides))
+	for k, v := range s.cfg.AccountOverrides {
+		cp.AccountOverrides[k] = v
+	}
 	return cp
+}
+
+// effectiveDailyProtection resolves per-account daily credit protection overriding global defaults.
+func (cfg RuntimeConfig) effectiveDailyProtection(accountKey string) (enabled bool, reserve float64) {
+	enabled = cfg.DailyCreditProtection
+	reserve = cfg.DailyCreditReserve
+	if ov, ok := cfg.AccountOverrides[accountKey]; ok {
+		if ov.DailyCreditProtection != nil {
+			enabled = *ov.DailyCreditProtection
+		}
+		if ov.DailyCreditReserve != nil && *ov.DailyCreditReserve >= 0 {
+			reserve = *ov.DailyCreditReserve
+		}
+	}
+	return enabled, reserve
+}
+
+// effectiveFallbackEnabled resolves per-account fallback enablement overriding global defaults.
+func (cfg RuntimeConfig) effectiveFallbackEnabled(accountKey string) bool {
+	if ov, ok := cfg.AccountOverrides[accountKey]; ok && ov.FallbackEnabled != nil {
+		return *ov.FallbackEnabled
+	}
+	return cfg.FallbackEnabled
 }

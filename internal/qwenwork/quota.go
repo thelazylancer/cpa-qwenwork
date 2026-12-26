@@ -274,18 +274,20 @@ func round4(v float64) float64 {
 	return math.Round(v*10000) / 10000
 }
 
-// checkDailyCreditProtection guards long-term credits when daily_credit_protection is enabled.
+// checkDailyCreditProtection guards long-term credits when daily_credit_protection is enabled
+// (respecting per-account overrides in RuntimeConfig.AccountOverrides).
 // Returns (blocked, retryAfterSeconds, reason).
 func (s *Service) checkDailyCreditProtection(callbackID string, cred ResolvedCredential) (bool, int, string) {
 	cfg := s.getConfig()
-	if !cfg.DailyCreditProtection {
+	enabled, reserve := cfg.effectiveDailyProtection(cred.accountKey())
+	if !enabled {
 		return false, 0, ""
 	}
 	snap, err := s.fetchWalletSnapshot(callbackID, cred, false)
 	if err != nil || !snap.HasDaily || snap.IsBiz {
 		return false, 0, ""
 	}
-	if snap.DailyBalance > cfg.DailyCreditReserve {
+	if snap.DailyBalance > reserve {
 		return false, 0, ""
 	}
 	now := s.now()
@@ -299,7 +301,7 @@ func (s *Service) checkDailyCreditProtection(callbackID string, cred ResolvedCre
 	}
 	reason := fmt.Sprintf(
 		"cpa-qwenwork: daily credit protection active for %s (daily %.2f <= reserve %.2f; protecting %.2f long-term credits until %s)",
-		cred.Label, snap.DailyBalance, cfg.DailyCreditReserve, snap.LongtermBal, resetAt.In(cstZone).Format("15:04 MST"),
+		cred.Label, snap.DailyBalance, reserve, snap.LongtermBal, resetAt.In(cstZone).Format("15:04 MST"),
 	)
 	return true, retrySec, reason
 }
