@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>CPA QwenWork Console</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --card: #1e293b;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent2: #818cf8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .title { display: flex; align-items: center; gap: 10px; }
+  .title h1 { margin: 0; font-size: 20px; font-weight: 700; }
+  .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: rgba(56,189,248,.16); color: var(--accent); border: 1px solid rgba(56,189,248,.35); }
+  .btn {
+    background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px;
+    font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .btn:hover { background: #1d4ed8; }
+  .btn.ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+  .btn.ghost:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.danger { background: rgba(248,113,113,.15); color: var(--bad); border: 1px solid rgba(248,113,113,.35); padding: 4px 10px; font-size: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+  .kpi-val.ok { color: var(--ok); }
+  .kpi-val.accent { color: var(--accent); }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  input[type="text"], input[type="number"], select {
+    background: #0f172a; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 10px; font-size: 13px;
+  }
+  label.switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(51,65,85,.6); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+  .b-oa { background: rgba(56,189,248,.16); color: var(--accent); }
+  .b-an { background: rgba(129,140,248,.18); color: var(--accent2); }
+  .b-ok { background: rgba(52,211,153,.15); color: var(--ok); }
+  .b-off { background: rgba(148,163,184,.15); color: var(--muted); }
+  .b-bad { background: rgba(248,113,113,.15); color: var(--bad); }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    background: rgba(56,189,248,.12); border: 1px solid rgba(56,189,248,.35); font-size: 12px;
+  }
+  .chip button { background: none; border: 0; color: var(--bad); cursor: pointer; font-weight: 700; padding: 0; }
+  .toast { position: fixed; right: 20px; bottom: 20px; background: #0ea5e9; color: #0f172a; font-weight: 700; padding: 10px 16px; border-radius: 10px; display: none; }
+  .muted { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title">
+      <h1>CPA QwenWork</h1>
+      <span class="pill" id="verPill">v0.1.0</span>
+      <span class="muted">CN + Global 双区原生插件</span>
+    </div>
+    <div class="row">
+      <button class="btn ghost" onclick="refreshAll()">刷新状态</button>
+      <button class="btn" onclick="saveSettings()">保存配置</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card"><div class="kpi-label">已跟踪每日积分 (Daily)</div><div class="kpi-val ok" id="kpiDaily">-</div></div>
+    <div class="card"><div class="kpi-label">长期积分 (Long-term)</div><div class="kpi-val accent" id="kpiLong">-</div></div>
+    <div class="card"><div class="kpi-label">总请求 / 成功</div><div class="kpi-val" id="kpiReq">0 / 0</div></div>
+    <div class="card"><div class="kpi-label">每日积分保护</div><div class="kpi-val" id="kpiGuard">关闭</div></div>
+  </div>
+
+  <div class="card">
+    <h2>核心策略：每日积分保护与账号级降级</h2>
+    <div class="row" style="margin-bottom:12px;">
+      <label class="switch">
+        <input type="checkbox" id="cfgDailyGuard"/>
+        开启每日积分保护（仅用每日 00:00 过期积分，保护长期 500 积分）
+      </label>
+      <span class="muted">保留阈值：</span>
+      <input type="number" id="cfgDailyReserve" step="0.5" min="0" style="width:90px;"/>
+    </div>
+    <div class="row" style="margin-bottom:10px;">
+      <label class="switch">
+        <input type="checkbox" id="cfgFallbackEnabled"/>
+        开启账号级模型降级链
+      </label>
+      <select id="fbAddSelect"></select>
+      <button class="btn ghost" onclick="addFallbackModel()">+ 添加降级模型</button>
+    </div>
+    <div class="row" id="fbChips"></div>
+  </div>
+
+  <div class="card">
+    <h2>模型别名映射（例如 deepseek-v4.1-flash → deepseek-flash）</h2>
+    <div class="row" style="margin-bottom:10px;">
+      <input type="text" id="aliasFrom" placeholder="对外别名 (如 deepseek-v4.1-flash)" style="width:240px;"/>
+      <span>→</span>
+      <select id="aliasTo"></select>
+      <button class="btn ghost" onclick="addAlias()">+ 添加映射</button>
+    </div>
+    <div class="row" id="aliasChips"></div>
+  </div>
+
+  <div class="card">
+    <h2>模型目录开关与思考档位 <span class="muted">勾选禁用即从 CPA 模型列表中隐藏</span></h2>
+    <table>
+      <thead>
+        <tr><th>启用</th><th>模型 ID</th><th>名称</th><th>上游协议</th><th>倍率</th><th>默认思考档位</th></tr>
+      </thead>
+      <tbody id="modelRows"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>账号钱包与实时请求统计</h2>
+    <table>
+      <thead>
+        <tr><th>账号</th><th>区域</th><th>套餐</th><th>每日积分</th><th>长期积分</th><th>请求 (成功/总数)</th><th>最近状态</th></tr>
+      </thead>
+      <tbody id="acctRows"></tbody>
+    </table>
+  </div>
+</div>
+<div class="toast" id="toast">已保存</div>
+
+<script>
+const API_BASE = (() => {
+  const m = location.pathname.match(/^(.*)\/v0\/resource\/plugins\/cpa-qwenwork\/panel/);
+  const prefix = m ? m[1] : "";
+  return prefix + "/v0/management/plugins/cpa-qwenwork";
+})();
+
+let state = {
+  settings: {
+    model_prefix: "",
+    base_url: "",
+    allowed_hosts: [],
+    model_aliases: {},
+    disabled_models: [],
+    daily_credit_protection: false,
+    daily_credit_reserve: 1,
+    fallback_enabled: false,
+    fallback_models: [],
+    model_efforts: {}
+  },
+  catalog: []
+};
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  setTimeout(() => { el.style.display = "none"; }, 2200);
+}
+
+function detectMgmtKey() {
+  const names = ["management_key", "management-key", "managementKey", "cpa_management_key", "admin_key", "key"];
+  const wins = [window];
+  try { if (window.parent && window.parent !== window) wins.push(window.parent); } catch (_) {}
+  for (const w of wins) {
+    try {
+      const p = new URLSearchParams(w.location.search);
+      const qk = p.get("key") || p.get("management_key") || p.get("management-key");
+      if (qk && qk.trim()) return qk.trim();
+    } catch (_) {}
+    for (const k of names) {
+      try {
+        const sv = w.sessionStorage && w.sessionStorage.getItem(k);
+        if (sv && sv.trim()) return sv.trim();
+        const lv = w.localStorage && w.localStorage.getItem(k);
+        if (lv && lv.trim()) return lv.trim();
+      } catch (_) {}
+    }
+  }
+  return "";
+}
+
+async function apiFetch(path, opts = {}) {
+  const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+  const key = detectMgmtKey();
+  if (key) headers["Authorization"] = "Bearer " + key;
+  const r = await fetch(API_BASE + path, Object.assign({ credentials: "same-origin" }, opts, { headers }));
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}
+
+function renderStrategy() {
+  const s = state.settings;
+  document.getElementById("cfgDailyGuard").checked = !!s.daily_credit_protection;
+  document.getElementById("cfgDailyReserve").value = s.daily_credit_reserve ?? 1;
+  document.getElementById("cfgFallbackEnabled").checked = !!s.fallback_enabled;
+  document.getElementById("kpiGuard").textContent = s.daily_credit_protection ? "已开启" : "关闭";
+
+  const fbBox = document.getElementById("fbChips");
+  fbBox.innerHTML = "";
+  (s.fallback_models || []).forEach((m, idx) => {
+    const span = document.createElement("span");
+    span.className = "chip";
+    span.innerHTML = `${idx + 1}. ${m} <button onclick="removeFallback(${idx})">×</button>`;
+    fbBox.appendChild(span);
+  });
+
+  const alBox = document.getElementById("aliasChips");
+  alBox.innerHTML = "";
+  Object.entries(s.model_aliases || {}).forEach(([k, v]) => {
+    const span = document.createElement("span");
+    span.className = "chip";
+    span.innerHTML = `${k} → ${v} <button onclick="removeAlias('${k.replace(/'/g,"\\'")}')">×</button>`;
+    alBox.appendChild(span);
+  });
+}
+
+function renderModels() {
+  const disabled = new Set(state.settings.disabled_models || []);
+  const efforts = state.settings.model_efforts || {};
+  const tbody = document.getElementById("modelRows");
+  const fbSel = document.getElementById("fbAddSelect");
+  const alSel = document.getElementById("aliasTo");
+  tbody.innerHTML = "";
+  fbSel.innerHTML = "";
+  alSel.innerHTML = "";
+
+  state.catalog.forEach(m => {
+    const opt1 = document.createElement("option");
+    opt1.value = m.id; opt1.textContent = `${m.id} (${m.price_factor}x)`;
+    fbSel.appendChild(opt1);
+    const opt2 = opt1.cloneNode(true);
+    alSel.appendChild(opt2);
+
+    const enabled = !disabled.has(m.id);
+    const isAnth = (m.format || "").includes("anthropic");
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td><input type="checkbox" ${enabled ? "checked" : ""} onchange="toggleModel('${m.id}', this.checked)"/></td>
+      <td><code>${m.id}</code></td>
+      <td>${m.display_name || m.id}</td>
+      <td><span class="badge ${isAnth ? "b-an" : "b-oa"}">${isAnth ? "Anthropic" : "OpenAI"}</span></td>
+      <td>${m.free ? '<span class="badge b-ok">FREE</span>' : m.price_factor + "x"}</td>
+      <td>
+        <select onchange="setEffort('${m.id}', this.value)">
+          ${["", "none", "low", "medium", "high", "xhigh"].map(e =>
+            `<option value="${e}" ${(efforts[m.id] || "") === e ? "selected" : ""}>${e || "默认"}</option>`
+          ).join("")}
+        </select>
+      </td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+function toggleModel(id, checked) {
+  const set = new Set(state.settings.disabled_models || []);
+  if (checked) set.delete(id); else set.add(id);
+  state.settings.disabled_models = Array.from(set);
+}
+function setEffort(id, val) {
+  state.settings.model_efforts = state.settings.model_efforts || {};
+  if (!val) delete state.settings.model_efforts[id]; else state.settings.model_efforts[id] = val;
+}
+function addFallbackModel() {
+  const id = document.getElementById("fbAddSelect").value;
+  if (!id) return;
+  const arr = state.settings.fallback_models || [];
+  if (!arr.includes(id)) arr.push(id);
+  state.settings.fallback_models = arr;
+  renderStrategy();
+}
+function removeFallback(idx) {
+  state.settings.fallback_models.splice(idx, 1);
+  renderStrategy();
+}
+function addAlias() {
+  const from = document.getElementById("aliasFrom").value.trim();
+  const to = document.getElementById("aliasTo").value;
+  if (!from || !to) return;
+  state.settings.model_aliases = state.settings.model_aliases || {};
+  state.settings.model_aliases[from] = to;
+  document.getElementById("aliasFrom").value = "";
+  renderStrategy();
+}
+function removeAlias(k) {
+  delete state.settings.model_aliases[k];
+  renderStrategy();
+}
+
+async function saveSettings() {
+  state.settings.daily_credit_protection = document.getElementById("cfgDailyGuard").checked;
+  state.settings.daily_credit_reserve = parseFloat(document.getElementById("cfgDailyReserve").value) || 0;
+  state.settings.fallback_enabled = document.getElementById("cfgFallbackEnabled").checked;
+  const res = await apiFetch("/settings", { method: "PUT", body: JSON.stringify(state.settings) });
+  state.settings = res.settings || state.settings;
+  renderStrategy();
+  toast("配置已保存并热生效");
+}
+
+async function refreshAll() {
+  try {
+    const [dash, mods] = await Promise.all([apiFetch("/dashboard"), apiFetch("/models")]);
+    document.getElementById("verPill").textContent = "v" + (dash.version || "0.1.0");
+    document.getElementById("kpiDaily").textContent = dash.sum_daily ?? "-";
+    document.getElementById("kpiLong").textContent = dash.sum_longterm ?? "-";
+    document.getElementById("kpiReq").textContent = `${dash.total_successes || 0} / ${dash.total_requests || 0}`;
+    state.settings = dash.settings || state.settings;
+    state.catalog = mods.models || [];
+    renderStrategy();
+    renderModels();
+
+    const byKey = {};
+    (dash.wallets || []).forEach(w => { byKey[w.account_key] = Object.assign({}, byKey[w.account_key], w); });
+    (dash.stats || []).forEach(s => { byKey[s.account_key] = Object.assign({}, byKey[s.account_key], s); });
+    const rows = Object.values(byKey);
+    const tb = document.getElementById("acctRows");
+    tb.innerHTML = rows.length ? "" : '<tr><td colspan="7" class="muted">暂无已触发过额度查询或请求的账号</td></tr>';
+    rows.forEach(r => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td><strong>${r.label || r.account_key}</strong></td>
+        <td><span class="badge ${r.provider === "qwenwork-intl" ? "b-an" : "b-oa"}">${r.provider || "-"}</span></td>
+        <td>${r.plan_name || "-"}</td>
+        <td>${r.has_daily ? r.daily_balance.toFixed(2) : "-"}</td>
+        <td>${r.longterm_balance != null ? r.longterm_balance.toFixed(2) : "-"}</td>
+        <td>${r.successes || 0} / ${r.requests || 0}</td>
+        <td><span class="badge ${r.last_status === "ok" ? "b-ok" : "b-off"}">${r.last_status || "idle"}</span></td>`;
+      tb.appendChild(tr);
+    });
+  } catch (e) {
+    toast("加载失败: " + e.message);
+  }
+}
+
+refreshAll();
+</script>
+</body>
+</html>

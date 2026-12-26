@@ -1,0 +1,23 @@
+# Build artifacts
+build/
+dist/
+*.so
+*.dylib
+*.dll
+*.h
+*.exe
+*.zip
+
+# Local credentials & runtime configs
+auths/
+data/
+*.config.json
+qwenwork-*.json
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
