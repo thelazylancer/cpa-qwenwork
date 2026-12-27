@@ -2,7 +2,6 @@ package qwenwork
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 )
@@ -10,13 +9,27 @@ import (
 // openAIToAnthropicRequest converts an OpenAI Chat Completions payload into an
 // Anthropic Messages payload for QwenWork models declared with format="anthropic/messages"
 // (such as qwen4-max, minimax-m4, minimax-m3.1-flash).
-func openAIToAnthropicRequest(body map[string]any, upstreamModel string, stream bool, effort string) map[string]any {
-	out := map[string]any{
-		"model":  upstreamModel,
-		"stream": stream,
+// It preserves tool_result images, places ephemeral prompt-cache breakpoints, injects
+// non-protected model_params, and maps reasoning effort to adaptive/disabled thinking.
+func openAIToAnthropicRequest(body map[string]any, model ModelMeta, upstreamModel string, stream bool, effort string) map[string]any {
+	out := map[string]any{}
+	protected := map[string]bool{
+		"model": true, "messages": true, "system": true, "tools": true,
+		"stream": true, "max_tokens": true, "thinking": true, "output_config": true,
+		"reasoning_effort": true,
 	}
+	for k, v := range model.ModelParams {
+		if !protected[k] {
+			out[k] = deepCopyValue(v)
+		}
+	}
+	out["model"] = upstreamModel
+	out["stream"] = stream
 
 	maxTokens := 8192
+	if model.MaxOutputTokens > 0 && model.MaxOutputTokens < 131072 {
+		maxTokens = int(model.MaxOutputTokens)
+	}
 	if v, ok := body["max_completion_tokens"].(float64); ok && int(v) > 0 {
 		maxTokens = int(v)
 	} else if v, ok := body["max_tokens"].(float64); ok && int(v) > 0 {
@@ -33,13 +46,17 @@ func openAIToAnthropicRequest(body map[string]any, upstreamModel string, stream 
 	if stop, ok := body["stop"]; ok && stop != nil {
 		switch sv := stop.(type) {
 		case string:
-			out["stop_sequences"] = []string{sv}
+			if sv != "" {
+				out["stop_sequences"] = []string{sv}
+			}
 		case []any:
-			out["stop_sequences"] = sv
+			if len(sv) > 0 {
+				out["stop_sequences"] = sv
+			}
 		}
 	}
 
-	var sysParts []string
+	var sysBlocks []map[string]any
 	var msgs []map[string]any
 
 	if rawMsgs, ok := body["messages"].([]any); ok {
@@ -52,14 +69,26 @@ func openAIToAnthropicRequest(body map[string]any, upstreamModel string, stream 
 			switch role {
 			case "system", "developer":
 				if txt := extractPlainText(m["content"]); txt != "" {
-					sysParts = append(sysParts, txt)
+					sysBlocks = append(sysBlocks, map[string]any{"type": "text", "text": txt})
 				}
 			case "tool":
 				callID, _ := m["tool_call_id"].(string)
+				contentBlocks := openAIContentToAnthropicBlocks(m["content"])
+				var toolContent any = extractPlainText(m["content"])
+				hasImg := false
+				for _, b := range contentBlocks {
+					if bm, ok := b.(map[string]any); ok && bm["type"] == "image" {
+						hasImg = true
+						break
+					}
+				}
+				if hasImg {
+					toolContent = contentBlocks
+				}
 				block := map[string]any{
 					"type":        "tool_result",
 					"tool_use_id": callID,
-					"content":     extractPlainText(m["content"]),
+					"content":     toolContent,
 				}
 				msgs = appendAnthropicMessage(msgs, "user", []any{block})
 			case "assistant":
@@ -100,8 +129,20 @@ func openAIToAnthropicRequest(body map[string]any, upstreamModel string, stream 
 		}
 	}
 
-	if len(sysParts) > 0 {
-		out["system"] = strings.Join(sysParts, "\n\n")
+	// Place ephemeral prompt-cache breakpoints on system, last user block, and last tool.
+	if len(sysBlocks) > 0 {
+		sysBlocks[len(sysBlocks)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
+		out["system"] = sysBlocks
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i]["role"] == "user" {
+			if blks, ok := msgs[i]["content"].([]any); ok && len(blks) > 0 {
+				if last, ok := blks[len(blks)-1].(map[string]any); ok && last["type"] != "tool_use" {
+					last["cache_control"] = map[string]string{"type": "ephemeral"}
+				}
+			}
+			break
+		}
 	}
 	out["messages"] = msgs
 
@@ -131,20 +172,57 @@ func openAIToAnthropicRequest(body map[string]any, upstreamModel string, stream 
 			anthTools = append(anthTools, tEntry)
 		}
 		if len(anthTools) > 0 {
+			anthTools[len(anthTools)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
 			out["tools"] = anthTools
 		}
 	}
 
-	if effort != "" && effort != "none" {
-		budget := effortToBudget(effort, maxTokens)
-		if budget >= 1024 {
-			out["thinking"] = map[string]any{
-				"type":          "enabled",
-				"budget_tokens": budget,
+	// Preserve explicit caller budget_tokens if provided; otherwise use adaptive/disabled thinking.
+	if existing, ok := body["thinking"].(map[string]any); ok && existing != nil {
+		if bt, okBT := existing["budget_tokens"].(float64); okBT && bt >= 1024 {
+			out["thinking"] = deepCopyValue(existing)
+			return out
+		}
+	}
+	applyAnthropicThinkingAndEffort(out, effort, false)
+	return out
+}
+
+func applyAnthropicThinkingAndEffort(body map[string]any, effort string, preserveExisting bool) {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "none" {
+		body["thinking"] = map[string]any{"type": "disabled"}
+		if oc, ok := body["output_config"].(map[string]any); ok {
+			delete(oc, "effort")
+			if len(oc) == 0 {
+				delete(body, "output_config")
+			}
+		}
+		return
+	}
+	if effort == "" && !preserveExisting {
+		return
+	}
+	hasValidThinking := false
+	if preserveExisting {
+		if existing, ok := body["thinking"].(map[string]any); ok && existing != nil {
+			typ := strings.ToLower(asString(existing["type"]))
+			if typ != "" && typ != "disabled" {
+				hasValidThinking = true
 			}
 		}
 	}
-	return out
+	if !hasValidThinking && effort != "" {
+		body["thinking"] = map[string]any{"type": "adaptive"}
+	}
+	if effort != "" {
+		oc, ok := body["output_config"].(map[string]any)
+		if !ok || oc == nil {
+			oc = map[string]any{}
+		}
+		oc["effort"] = effort
+		body["output_config"] = oc
+	}
 }
 
 func effortToBudget(effort string, maxTokens int) int {
@@ -220,8 +298,13 @@ func openAIContentToAnthropicBlocks(content any) []any {
 					out = append(out, map[string]any{"type": "text", "text": txt})
 				}
 			case "image_url":
-				iu, _ := m["image_url"].(map[string]any)
-				rawURL, _ := iu["url"].(string)
+				var rawURL string
+				switch iv := m["image_url"].(type) {
+				case string:
+					rawURL = strings.TrimSpace(iv)
+				case map[string]any:
+					rawURL, _ = iv["url"].(string)
+				}
 				if strings.HasPrefix(rawURL, "data:") {
 					if semi := strings.Index(rawURL, ";base64,"); semi > 5 {
 						mediaType := rawURL[5:semi]
@@ -284,10 +367,10 @@ func anthropicResponseToOpenAI(raw []byte, responseModel string) ([]byte, error)
 			Input    json.RawMessage `json:"input"`
 		} `json:"content"`
 		Usage struct {
-			InputTokens              int `json:"input_tokens"`
-			OutputTokens             int `json:"output_tokens"`
-			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+			InputTokens              int64 `json:"input_tokens"`
+			OutputTokens             int64 `json:"output_tokens"`
+			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &a); err != nil {
@@ -330,6 +413,16 @@ func anthropicResponseToOpenAI(raw []byte, responseModel string) ([]byte, error)
 	}
 
 	promptTokens := a.Usage.InputTokens + a.Usage.CacheReadInputTokens + a.Usage.CacheCreationInputTokens
+	usage := map[string]any{
+		"prompt_tokens":     promptTokens,
+		"completion_tokens": a.Usage.OutputTokens,
+		"total_tokens":      promptTokens + a.Usage.OutputTokens,
+	}
+	if a.Usage.CacheReadInputTokens > 0 {
+		usage["prompt_tokens_details"] = map[string]any{
+			"cached_tokens": a.Usage.CacheReadInputTokens,
+		}
+	}
 	out := map[string]any{
 		"id":      firstNonEmpty(a.ID, "chatcmpl-"+randomUUID()[:12]),
 		"object":  "chat.completion",
@@ -342,26 +435,25 @@ func anthropicResponseToOpenAI(raw []byte, responseModel string) ([]byte, error)
 				"finish_reason": mapAnthropicStopReason(a.StopReason),
 			},
 		},
-		"usage": map[string]any{
-			"prompt_tokens":     promptTokens,
-			"completion_tokens": a.Usage.OutputTokens,
-			"total_tokens":      promptTokens + a.Usage.OutputTokens,
-		},
+		"usage": usage,
 	}
 	return json.Marshal(out)
 }
 
 // anthropicSSETranslator converts Anthropic Messages SSE events into OpenAI Chat Completions SSE chunks.
 type anthropicSSETranslator struct {
-	id            string
-	model         string
-	created       int64
-	sentRole      bool
-	toolIndex     int
-	blockToTool   map[int]int
-	finishReason  string
-	inputTokens   int
-	outputTokens  int
+	id                string
+	model             string
+	created           int64
+	sentRole          bool
+	toolIndex         int
+	sawToolUse        bool
+	blockToTool       map[int]int
+	finishReason      string
+	inputTokens       int64
+	outputTokens      int64
+	cacheReadTokens   int64
+	cacheCreateTokens int64
 }
 
 func newAnthropicSSETranslator(model string) *anthropicSSETranslator {
@@ -373,10 +465,10 @@ func newAnthropicSSETranslator(model string) *anthropicSSETranslator {
 	}
 }
 
-func (t *anthropicSSETranslator) translateData(data string) [][]byte {
+func (t *anthropicSSETranslator) translateData(data string) ([][]byte, error) {
 	var ev map[string]any
 	if json.Unmarshal([]byte(data), &ev) != nil {
-		return nil
+		return nil, nil
 	}
 	evType, _ := ev["type"].(string)
 	var chunks [][]byte
@@ -405,7 +497,7 @@ func (t *anthropicSSETranslator) translateData(data string) [][]byte {
 			frame["usage"] = usage
 		}
 		if b, err := json.Marshal(frame); err == nil {
-			chunks = append(chunks, []byte("data: "+string(b)+"\n\n"))
+			chunks = append(chunks, b)
 		}
 	}
 
@@ -416,8 +508,14 @@ func (t *anthropicSSETranslator) translateData(data string) [][]byte {
 				t.id = id
 			}
 			if u, ok := msg["usage"].(map[string]any); ok {
-				if inTok, ok := u["input_tokens"].(float64); ok {
-					t.inputTokens = int(inTok)
+				if n, ok := coerceNonNegInt64(u["input_tokens"]); ok {
+					t.inputTokens = n
+				}
+				if n, ok := coerceNonNegInt64(u["cache_read_input_tokens"]); ok {
+					t.cacheReadTokens = n
+				}
+				if n, ok := coerceNonNegInt64(u["cache_creation_input_tokens"]); ok {
+					t.cacheCreateTokens = n
 				}
 			}
 		}
@@ -427,6 +525,7 @@ func (t *anthropicSSETranslator) translateData(data string) [][]byte {
 			if asString(cb["type"]) == "tool_use" {
 				ti := t.toolIndex
 				t.toolIndex++
+				t.sawToolUse = true
 				t.blockToTool[idx] = ti
 				emit(map[string]any{
 					"tool_calls": []map[string]any{
@@ -477,28 +576,48 @@ func (t *anthropicSSETranslator) translateData(data string) [][]byte {
 			}
 		}
 		if u, ok := ev["usage"].(map[string]any); ok {
-			if outTok, ok := u["output_tokens"].(float64); ok {
-				t.outputTokens = int(outTok)
+			if n, ok := coerceNonNegInt64(u["input_tokens"]); ok && n > 0 {
+				t.inputTokens = n
+			}
+			if n, ok := coerceNonNegInt64(u["output_tokens"]); ok {
+				t.outputTokens = n
+			}
+			if n, ok := coerceNonNegInt64(u["cache_read_input_tokens"]); ok && n > 0 {
+				t.cacheReadTokens = n
+			}
+			if n, ok := coerceNonNegInt64(u["cache_creation_input_tokens"]); ok && n > 0 {
+				t.cacheCreateTokens = n
 			}
 		}
 	case "message_stop":
-		fr := firstNonEmpty(t.finishReason, "stop")
+		fr := t.finishReason
+		if fr == "" {
+			if t.sawToolUse {
+				fr = "tool_calls"
+			} else {
+				fr = "stop"
+			}
+		}
+		promptTotal := t.inputTokens + t.cacheReadTokens + t.cacheCreateTokens
 		var usage map[string]any
-		if t.inputTokens > 0 || t.outputTokens > 0 {
+		if promptTotal > 0 || t.outputTokens > 0 {
 			usage = map[string]any{
-				"prompt_tokens":     t.inputTokens,
+				"prompt_tokens":     promptTotal,
 				"completion_tokens": t.outputTokens,
-				"total_tokens":      t.inputTokens + t.outputTokens,
+				"total_tokens":      promptTotal + t.outputTokens,
+			}
+			if t.cacheReadTokens > 0 {
+				usage["prompt_tokens_details"] = map[string]any{
+					"cached_tokens": t.cacheReadTokens,
+				}
 			}
 		}
 		emit(nil, fr, usage)
-		chunks = append(chunks, []byte("data: [DONE]\n\n"))
+		chunks = append(chunks, []byte("[DONE]"))
 	case "error":
-		// Surface upstream error cleanly
-		msg := fmt.Sprintf("upstream error: %s", data)
-		emit(map[string]any{"content": "\n[" + msg + "]"}, "stop", nil)
+		return nil, classifySSEErrorPayload(data, ev["error"])
 	}
-	return chunks
+	return chunks, nil
 }
 
 func asFloat(v any) float64 {

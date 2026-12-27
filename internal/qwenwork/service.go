@@ -16,15 +16,15 @@ const maxRecentEvents = 100
 
 // AccountStats tracks live request counters per QwenWork account.
 type AccountStats struct {
-	AccountKey  string `json:"account_key"`
-	Label       string `json:"label"`
-	Provider    string `json:"provider"`
-	Requests    int64  `json:"requests"`
-	Successes   int64  `json:"successes"`
-	Failures    int64  `json:"failures"`
-	LastModel   string `json:"last_model,omitempty"`
-	LastStatus  string `json:"last_status,omitempty"`
-	LastUsedAt  string `json:"last_used_at,omitempty"`
+	AccountKey string `json:"account_key"`
+	Label      string `json:"label"`
+	Provider   string `json:"provider"`
+	Requests   int64  `json:"requests"`
+	Successes  int64  `json:"successes"`
+	Failures   int64  `json:"failures"`
+	LastModel  string `json:"last_model,omitempty"`
+	LastStatus string `json:"last_status,omitempty"`
+	LastUsedAt string `json:"last_used_at,omitempty"`
 }
 
 // UsageEvent captures a single request outcome for the CPAMP panel live feed.
@@ -55,36 +55,44 @@ type Service struct {
 	hostAuthDir string
 	stopping    bool
 
-	streams     map[string]bool
-	logins      map[string]*loginSession
-	sessions    map[string]*sessionTicket
-	modelCache  map[string]cachedCatalog
-	knownModels map[string]ModelMeta
-	spent       map[string]spentRefresh
-	wallets     map[string]WalletSnapshot
-	stats       map[string]*AccountStats
-	events      []UsageEvent
+	streams        map[string]bool
+	logins         map[string]*loginSession
+	sessions       map[string]*sessionTicket
+	sessionFlights map[string]*sessionFlight
+	modelCache     map[string]cachedCatalog
+	knownModels    map[string]ModelMeta
+	spent          map[string]spentRefresh
+	wallets        map[string]WalletSnapshot
+	cooldowns      map[string]*modelCooldownEntry
+	refNames       map[string]bool
+	refLess        map[string]bool
+	stats          map[string]*AccountStats
+	events         []UsageEvent
 }
 
 // NewService constructs a ready-to-use QwenWork plugin service.
 func NewService(rpc RPC, version string) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
-		ctx:         ctx,
-		cancel:      cancel,
-		version:     firstNonEmpty(version, "0.1.0"),
-		cfg:         DefaultRuntimeConfig(),
-		RPC:         rpc,
-		policy:      HostPolicy{},
-		streams:     map[string]bool{},
-		logins:      map[string]*loginSession{},
-		sessions:    map[string]*sessionTicket{},
-		modelCache:  map[string]cachedCatalog{},
-		knownModels: map[string]ModelMeta{},
-		spent:       map[string]spentRefresh{},
-		wallets:     map[string]WalletSnapshot{},
-		stats:       map[string]*AccountStats{},
-		events:      make([]UsageEvent, 0, maxRecentEvents),
+		ctx:            ctx,
+		cancel:         cancel,
+		version:        firstNonEmpty(version, "0.1.0"),
+		cfg:            DefaultRuntimeConfig(),
+		RPC:            rpc,
+		policy:         HostPolicy{},
+		streams:        map[string]bool{},
+		logins:         map[string]*loginSession{},
+		sessions:       map[string]*sessionTicket{},
+		sessionFlights: map[string]*sessionFlight{},
+		modelCache:     map[string]cachedCatalog{},
+		knownModels:    map[string]ModelMeta{},
+		spent:          map[string]spentRefresh{},
+		wallets:        map[string]WalletSnapshot{},
+		cooldowns:      map[string]*modelCooldownEntry{},
+		refNames:       map[string]bool{},
+		refLess:        map[string]bool{},
+		stats:          map[string]*AccountStats{},
+		events:         make([]UsageEvent, 0, maxRecentEvents),
 	}
 }
 
@@ -165,9 +173,16 @@ func (s *Service) Shutdown() {
 	}
 	s.streams = map[string]bool{}
 	s.logins = map[string]*loginSession{}
+	for _, fl := range s.sessionFlights {
+		fl.invalidated = true
+	}
 	s.sessions = map[string]*sessionTicket{}
+	s.sessionFlights = map[string]*sessionFlight{}
 	s.modelCache = map[string]cachedCatalog{}
 	s.spent = map[string]spentRefresh{}
+	s.cooldowns = map[string]*modelCooldownEntry{}
+	s.refNames = map[string]bool{}
+	s.refLess = map[string]bool{}
 	s.mu.Unlock()
 
 	if cancel != nil {
@@ -205,8 +220,8 @@ func (s *Service) registration() map[string]any {
 			"model_provider":          true,
 			"executor":                true,
 			"executor_model_scope":    pluginapi.ExecutorModelScopeOAuth,
-			"executor_input_formats":  []string{"openai"},
-			"executor_output_formats": []string{"openai"},
+			"executor_input_formats":  []string{"openai", "claude", "openai-response"},
+			"executor_output_formats": []string{"openai", "claude", "openai-response"},
 			"quota_provider":          true,
 			"management_api":          true,
 		},
@@ -254,7 +269,11 @@ func (s *Service) Dispatch(method string, b []byte) (any, error) {
 		s.cfg = cfg
 		s.diskLoaded = false
 		s.policy.Allow = append([]string(nil), cfg.AllowedHosts...)
+		for _, fl := range s.sessionFlights {
+			fl.invalidated = true
+		}
 		s.sessions = map[string]*sessionTicket{}
+		s.sessionFlights = map[string]*sessionFlight{}
 		s.modelCache = map[string]cachedCatalog{}
 		hasDir := s.hostAuthDir != ""
 		s.mu.Unlock()

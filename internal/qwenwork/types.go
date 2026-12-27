@@ -27,15 +27,18 @@ const (
 	OriginCN   = "https://gateway.qwenwork.cn"
 	OriginIntl = "https://gateway.qwenwork.ai"
 
-	ClientIDCN       = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
-	RedirectURICN    = "qwenwork-cn://"
-	ClientIDIntl     = "cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a"
-	RedirectURIIntl  = "qwenwork://"
+	ClientIDCN      = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
+	RedirectURICN   = "qwenwork-cn://"
+	ClientIDIntl    = "cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a"
+	RedirectURIIntl = "qwenwork://"
 
-	ClientVersion  = "2.5.1"
-	ReleaseVersion = "2.5.1-26120807"
-	ClientBuild    = "26120807"
-	UserAgentApp   = "QwenWork/2.5.1"
+	ClientVersion  = "2.9.2"
+	ReleaseVersion = "2.9.2-26122405"
+	ClientBuild    = "26122405"
+	UserAgentApp   = "qwenwork/2.9.2"
+
+	MaasEngineUserAgent    = "ai-sdk/provider-utils/4.0.33 runtime/node.js/v22.14.0"
+	AnthropicVersionHeader = "2023-06-01"
 
 	RefreshLeadSeconds = 600
 

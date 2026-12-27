@@ -5,16 +5,17 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const (
-	walletsPath      = "/api/v1/adapter/user/wallets"
-	walletCacheTTL   = 60 * time.Second
-	defaultDailyCap  = 200.0
-	defaultLongCap   = 500.0
+	walletsPath     = "/api/v1/adapter/user/wallets"
+	walletCacheTTL  = 60 * time.Second
+	defaultDailyCap = 200.0
+	defaultLongCap  = 500.0
 )
 
 var cstZone = time.FixedZone("CST", 8*3600)
@@ -272,6 +273,16 @@ func (s *Service) fetchQuota(req pluginapi.QuotaFetchRequest, callbackID string)
 
 func round4(v float64) float64 {
 	return math.Round(v*10000) / 10000
+}
+
+func (s *Service) invalidateWalletCache(accountKey string) {
+	key := strings.TrimSpace(accountKey)
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.wallets, key)
+	s.mu.Unlock()
 }
 
 // checkDailyCreditProtection guards long-term credits when daily_credit_protection is enabled

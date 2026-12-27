@@ -11,26 +11,29 @@ import (
 )
 
 const (
-	chatModesPath     = "/api/desktop/chat-modes"
-	legacyModelsPath  = "/algo/api/v2/model/list?Encode=1"
-	modelCatalogTTL   = 15 * time.Minute
-	formatOpenAIChat  = "openai/chat-completions"
-	formatAnthropic   = "anthropic/messages"
+	chatModesPath         = "/api/desktop/chat-modes"
+	legacyModelsPath      = "/algo/api/v2/model/list?Encode=1"
+	modelCatalogTTL       = 15 * time.Minute
+	formatOpenAIChat      = "openai/chat-completions"
+	formatAnthropic       = "anthropic/messages"
+	formatOpenAIResponses = "openai/responses"
 )
 
 // ModelMeta describes a single QwenWork model discovered from upstream or static fallback.
 type ModelMeta struct {
-	ID            string   `json:"id"`
-	DisplayName   string   `json:"display_name"`
-	Description   string   `json:"description,omitempty"`
-	Format        string   `json:"format"` // "openai/chat-completions" | "anthropic/messages"
-	PriceFactor   float64  `json:"price_factor"`
-	Free          bool     `json:"free"`
-	Vision        bool     `json:"vision"`
-	Reasoning     bool     `json:"reasoning"`
-	ContextLength int64    `json:"context_length"`
-	Badges        []string `json:"badges,omitempty"`
-	AliasOf       string   `json:"alias_of,omitempty"`
+	ID              string         `json:"id"`
+	DisplayName     string         `json:"display_name"`
+	Description     string         `json:"description,omitempty"`
+	Format          string         `json:"format"` // "openai/chat-completions" | "anthropic/messages" | "openai/responses"
+	PriceFactor     float64        `json:"price_factor"`
+	Free            bool           `json:"free"`
+	Vision          bool           `json:"vision"`
+	Reasoning       bool           `json:"reasoning"`
+	ContextLength   int64          `json:"context_length"`
+	MaxOutputTokens int64          `json:"max_output_tokens,omitempty"`
+	ModelParams     map[string]any `json:"model_params,omitempty"`
+	Badges          []string       `json:"badges,omitempty"`
+	AliasOf         string         `json:"alias_of,omitempty"`
 }
 
 type cachedCatalog struct {
@@ -45,6 +48,7 @@ var staticCNModels = []ModelMeta{
 	{ID: "qwen3.8-max", DisplayName: "Qwen3.8-Max", Format: formatOpenAIChat, PriceFactor: 1.9, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "minimax-m4", DisplayName: "MiniMax-M4", Format: formatAnthropic, PriceFactor: 0.72, Vision: true, Reasoning: true, ContextLength: 500000},
 	{ID: "minimax-m3.1-flash", DisplayName: "MiniMax-M3.1-Flash", Format: formatAnthropic, PriceFactor: 0.2, Vision: true, Reasoning: true, ContextLength: 1000000},
+	{ID: "glm-5.4", DisplayName: "GLM-5.4", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "glm-5.3", DisplayName: "GLM-5.3", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: false, Reasoning: true, ContextLength: 1000000},
 	{ID: "glm-5.3-flash", DisplayName: "GLM-5.3-Flash", Format: formatOpenAIChat, PriceFactor: 0.2, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "kimi-k3.1-pro", DisplayName: "Kimi-K3.1-Pro", Format: formatOpenAIChat, PriceFactor: 2.6, Vision: true, Reasoning: true, ContextLength: 1000000},
@@ -58,6 +62,7 @@ var staticIntlModels = []ModelMeta{
 	{ID: "qwen3.8-max", DisplayName: "Qwen3.8-Max", Format: formatOpenAIChat, PriceFactor: 1.9, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "minimax-m4", DisplayName: "MiniMax-M4", Format: formatAnthropic, PriceFactor: 0.72, Vision: true, Reasoning: true, ContextLength: 500000},
 	{ID: "minimax-m3.1-flash", DisplayName: "MiniMax-M3.1-Flash", Format: formatAnthropic, PriceFactor: 0.2, Vision: true, Reasoning: true, ContextLength: 1000000},
+	{ID: "glm-5.4", DisplayName: "GLM-5.4", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "glm-5.3", DisplayName: "GLM-5.3", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: false, Reasoning: true, ContextLength: 1000000},
 	{ID: "glm-5.3-flash", DisplayName: "GLM-5.3-Flash", Format: formatOpenAIChat, PriceFactor: 0.2, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "kimi-k3.1-pro", DisplayName: "Kimi-K3.1-Pro", Format: formatOpenAIChat, PriceFactor: 2.6, Vision: true, Reasoning: true, ContextLength: 1000000},
@@ -84,11 +89,26 @@ type rawChatModeItem struct {
 	IsVL                bool               `json:"is_vl"`
 	IsReasoning         bool               `json:"is_reasoning"`
 	MaxInputTokens      int64              `json:"max_input_tokens"`
+	MaxOutputTokens     int64              `json:"max_output_tokens"`
+	ModelParams         map[string]any     `json:"model_params"`
 	Badges              []rawChatModeBadge `json:"badges"`
 	I18n                struct {
 		DisplayName map[string]string `json:"display_name"`
 		Description map[string]string `json:"description"`
 	} `json:"i18n"`
+}
+
+func normalizeCatalogFormat(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", formatOpenAIChat, "openai", "chat-completions", "openai/chat":
+		return formatOpenAIChat, true
+	case formatAnthropic, "anthropic", "claude", "messages":
+		return formatAnthropic, true
+	case formatOpenAIResponses, "openai-responses", "openai-response", "responses":
+		return formatOpenAIResponses, true
+	default:
+		return "", false
+	}
 }
 
 // ParseChatModesCatalog parses /api/desktop/chat-modes (schema v2) into normalized ModelMeta entries.
@@ -110,11 +130,8 @@ func ParseChatModesCatalog(body []byte) []ModelMeta {
 		if it.Enable != nil && !*it.Enable {
 			continue
 		}
-		fmtNorm := strings.ToLower(strings.TrimSpace(it.Format))
-		if fmtNorm == "" {
-			fmtNorm = formatOpenAIChat
-		}
-		if fmtNorm != formatOpenAIChat && fmtNorm != formatAnthropic {
+		fmtNorm, ok := normalizeCatalogFormat(it.Format)
+		if !ok {
 			continue
 		}
 		ctxLen := it.MaxInputTokens
@@ -134,17 +151,23 @@ func ParseChatModesCatalog(body []byte) []ModelMeta {
 				badges = append(badges, lbl)
 			}
 		}
+		var modelParams map[string]any
+		if len(it.ModelParams) > 0 {
+			modelParams = deepCopyValue(it.ModelParams).(map[string]any)
+		}
 		meta := ModelMeta{
-			ID:            key,
-			DisplayName:   name,
-			Description:   strings.TrimSpace(desc),
-			Format:        fmtNorm,
-			PriceFactor:   pf,
-			Free:          isFree,
-			Vision:        it.IsVL,
-			Reasoning:     it.IsReasoning,
-			ContextLength: ctxLen,
-			Badges:        badges,
+			ID:              key,
+			DisplayName:     name,
+			Description:     strings.TrimSpace(desc),
+			Format:          fmtNorm,
+			PriceFactor:     pf,
+			Free:            isFree,
+			Vision:          it.IsVL,
+			Reasoning:       it.IsReasoning,
+			ContextLength:   ctxLen,
+			MaxOutputTokens: it.MaxOutputTokens,
+			ModelParams:     modelParams,
+			Badges:          badges,
 		}
 		if existing, exists := byKey[key]; exists {
 			// Replace generic tier name ("Standard"/"Pro"/"Flagship") with specific model name
@@ -191,14 +214,15 @@ func parseLegacyModelList(body []byte) []ModelMeta {
 		return nil
 	}
 	var entries []struct {
-		Key            string `json:"key"`
-		DisplayName    string `json:"display_name"`
-		Name           string `json:"name"`
-		Description    string `json:"description"`
-		IsVL           bool   `json:"is_vl"`
-		IsReasoning    bool   `json:"is_reasoning"`
-		MaxInputTokens int64  `json:"max_input_tokens"`
-		ContextWindow  int64  `json:"context_window"`
+		Key            string   `json:"key"`
+		DisplayName    string   `json:"display_name"`
+		Name           string   `json:"name"`
+		Description    string   `json:"description"`
+		PriceFactor    *float64 `json:"price_factor"`
+		IsVL           bool     `json:"is_vl"`
+		IsReasoning    bool     `json:"is_reasoning"`
+		MaxInputTokens int64    `json:"max_input_tokens"`
+		ContextWindow  int64    `json:"context_window"`
 	}
 	if json.Unmarshal(sceneRaw, &entries) != nil {
 		return nil
@@ -218,12 +242,17 @@ func parseLegacyModelList(body []byte) []ModelMeta {
 		if ctxLen <= 0 {
 			ctxLen = 131072
 		}
+		pf := 1.0
+		if e.PriceFactor != nil {
+			pf = *e.PriceFactor
+		}
 		out = append(out, ModelMeta{
 			ID:            k,
 			DisplayName:   firstNonEmpty(e.DisplayName, e.Name, k),
 			Description:   strings.TrimSpace(e.Description),
 			Format:        formatOpenAIChat,
-			PriceFactor:   1.0,
+			PriceFactor:   pf,
+			Free:          e.PriceFactor != nil && *e.PriceFactor == 0,
 			Vision:        e.IsVL,
 			Reasoning:     e.IsReasoning,
 			ContextLength: ctxLen,
@@ -300,21 +329,35 @@ func (s *Service) discoverModels(callbackID string, cred ResolvedCredential) []M
 	return merged
 }
 
-func (s *Service) lookupUpstreamFormat(provider, modelID string) string {
+func (s *Service) lookupModelMeta(provider, modelID string) ModelMeta {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if m, ok := s.knownModels[provider+":"+modelID]; ok && m.Format != "" {
-		return m.Format
+	if m, ok := s.knownModels[provider+":"+modelID]; ok {
+		return m
 	}
 	for _, m := range staticIntlModels {
 		if m.ID == modelID {
-			return m.Format
+			return m
 		}
 	}
 	for _, m := range staticCNModels {
 		if m.ID == modelID {
-			return m.Format
+			return m
 		}
+	}
+	return ModelMeta{
+		ID:            modelID,
+		DisplayName:   modelID,
+		Format:        formatOpenAIChat,
+		Reasoning:     true,
+		ContextLength: 131072,
+	}
+}
+
+func (s *Service) lookupUpstreamFormat(provider, modelID string) string {
+	meta := s.lookupModelMeta(provider, modelID)
+	if meta.Format != "" {
+		return meta.Format
 	}
 	return formatOpenAIChat
 }

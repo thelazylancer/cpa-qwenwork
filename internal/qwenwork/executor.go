@@ -54,6 +54,17 @@ func isQuotaOrRateLimit(status int, body []byte) bool {
 	return false
 }
 
+func isQuotaExhausted(status int, body []byte) bool {
+	if status == http.StatusPaymentRequired {
+		return true
+	}
+	low := strings.ToLower(string(body))
+	return strings.Contains(low, "insufficient") ||
+		strings.Contains(low, "credit") ||
+		strings.Contains(low, "balance") ||
+		strings.Contains(low, "quota exceeded")
+}
+
 func (s *Service) openUpstreamStream(callbackID, target string, headers http.Header, body []byte) (upstreamStream, error) {
 	var out upstreamStream
 	if s.RPC == nil {
@@ -137,17 +148,20 @@ func (s *Service) emitStreamChunk(streamID string, payload []byte) error {
 }
 
 type preparedExecution struct {
-	Cred          ResolvedCredential
-	DisplayModel  string
-	Candidates    []string // primary upstream model followed by optional fallback chain
-	Effort        string
-	OpenAIBody    map[string]any
-	SessionSeed   string
+	Cred         ResolvedCredential
+	ClientProto  wireProtocol
+	DisplayModel string
+	Candidates   []string
+	Effort       string
+	ClientBody   map[string]any
+	OpenAIBody   map[string]any
+	SessionSeed  string
 }
 
 func (s *Service) prepareExecution(req executorRPCRequest, stream bool) (preparedExecution, error) {
-	if req.Format != "" && req.Format != "openai" && req.Format != "chat-completions" {
-		return preparedExecution{}, fault(pluginabi.ErrorCodeRequestScoped, "cpa-qwenwork: only OpenAI Chat Completions input is supported", http.StatusBadRequest)
+	clientProto, err := parseWireProtocol(req.Format, req.SourceFormat)
+	if err != nil {
+		return preparedExecution{}, err
 	}
 	cfg := s.getConfig()
 	displayModel, primaryUpstream, suffixEffort := parseModelAndEffort(req.Model, cfg.ModelPrefix, cfg.ModelAliases)
@@ -172,12 +186,9 @@ func (s *Service) prepareExecution(req executorRPCRequest, stream bool) (prepare
 		return preparedExecution{}, err
 	}
 
-	// Resolve effective reasoning effort: @suffix > explicit body > config default
 	effort := suffixEffort
 	if effort == "" {
-		if re, ok := body["reasoning_effort"].(string); ok && isValidEffort(strings.ToLower(strings.TrimSpace(re))) {
-			effort = strings.ToLower(strings.TrimSpace(re))
-		}
+		effort = extractEffortFromBody(body, clientProto)
 	}
 	if effort == "" {
 		if def, ok := cfg.ModelEfforts[primaryUpstream]; ok {
@@ -187,7 +198,6 @@ func (s *Service) prepareExecution(req executorRPCRequest, stream bool) (prepare
 		}
 	}
 
-	// Build candidate chain (primary + optional account-level fallback models)
 	candidates := []string{primaryUpstream}
 	if cfg.effectiveFallbackEnabled(cred.accountKey()) {
 		for _, fb := range cfg.FallbackModels {
@@ -197,36 +207,30 @@ func (s *Service) prepareExecution(req executorRPCRequest, stream bool) (prepare
 		}
 	}
 
-	// Extract deterministic prompt-cache seed from first system/user message if available
-	seed := extractConversationSeed(body)
+	var openAIBody map[string]any
+	switch clientProto {
+	case protoOpenAIChat:
+		openAIBody = body
+	case protoAnthropic:
+		openAIBody = anthropicRequestToOpenAI(body)
+	case protoOpenAIResponses:
+		openAIBody = responsesRequestToOpenAI(body)
+	}
 
+	seed := extractConversationSeedForProtocol(body, clientProto)
 	body["stream"] = stream
+	openAIBody["stream"] = stream
+
 	return preparedExecution{
 		Cred:         cred,
+		ClientProto:  clientProto,
 		DisplayModel: displayModel,
 		Candidates:   candidates,
 		Effort:       effort,
-		OpenAIBody:   body,
+		ClientBody:   body,
+		OpenAIBody:   openAIBody,
 		SessionSeed:  seed,
 	}, nil
-}
-
-func extractConversationSeed(body map[string]any) string {
-	if u, ok := body["user"].(string); ok && strings.TrimSpace(u) != "" {
-		return strings.TrimSpace(u)
-	}
-	msgs, ok := body["messages"].([]any)
-	if !ok || len(msgs) == 0 {
-		return ""
-	}
-	if first, ok := msgs[0].(map[string]any); ok {
-		txt := extractPlainText(first["content"])
-		if len(txt) > 256 {
-			txt = txt[:256]
-		}
-		return strings.TrimSpace(txt)
-	}
-	return ""
 }
 
 func (s *Service) resolveExecutionBase(ticket *sessionTicket) (string, error) {
@@ -237,47 +241,49 @@ func (s *Service) resolveExecutionBase(ticket *sessionTicket) (string, error) {
 	return ticket.BaseURL, nil
 }
 
-func buildUpstreamPayload(baseBody map[string]any, upstreamModel, format, effort string, stream bool) (endpointPath string, rawBody []byte, isAnthropic bool, err error) {
-	cloned := deepCopyValue(baseBody).(map[string]any)
-	sanitizeToolSchemas(cloned, upstreamModel)
+func (s *Service) buildUpstreamRequest(prep preparedExecution, model ModelMeta, upstreamModel string, stream bool) (endpointPath string, bodyMap map[string]any, upProto wireProtocol) {
+	upProto = protocolFromCatalogFormat(model.Format)
+	endpointPath = endpointPathForProtocol(upProto)
+	refKey := refModelKey(prep.Cred.Provider, upstreamModel)
 
-	if format == formatAnthropic {
-		anthBody := openAIToAnthropicRequest(cloned, upstreamModel, stream, effort)
-		b, err := json.Marshal(anthBody)
-		return "/v1/messages", b, true, err
+	if prep.ClientProto == upProto {
+		bodyMap = prepareNativeUpstreamBody(prep.ClientBody, model, upstreamModel, upProto, prep.Effort, stream)
+		s.applyKnownToolRefFixes(bodyMap, refKey)
+		return endpointPath, bodyMap, upProto
 	}
 
-	cloned["model"] = upstreamModel
-	cloned["stream"] = stream
-	if effort != "" {
-		if effort == "none" {
-			delete(cloned, "reasoning_effort")
-			cloned["enable_thinking"] = false
-		} else {
-			cloned["reasoning_effort"] = effort
-		}
+	clonedOAI := deepCopyValue(prep.OpenAIBody).(map[string]any)
+	sanitizeToolSchemas(clonedOAI, upstreamModel)
+	switch upProto {
+	case protoAnthropic:
+		bodyMap = openAIToAnthropicRequest(clonedOAI, model, upstreamModel, stream, prep.Effort)
+	case protoOpenAIResponses:
+		bodyMap = openAIToResponsesRequest(clonedOAI, model, upstreamModel, stream, prep.Effort)
+	default:
+		bodyMap = prepareNativeUpstreamBody(clonedOAI, model, upstreamModel, protoOpenAIChat, prep.Effort, stream)
 	}
-	b, err := json.Marshal(cloned)
-	return "/v1/chat/completions", b, false, err
+	s.applyKnownToolRefFixes(bodyMap, refKey)
+	return endpointPath, bodyMap, upProto
 }
 
-func buildMaaSHeaders(ticket *sessionTicket, sessionSeed string, stream bool, isAnthropic bool) http.Header {
+func buildMaaSHeaders(ticket *sessionTicket, sessionSeed string, stream bool, upProto wireProtocol) http.Header {
 	accept := "application/json"
 	if stream {
 		accept = "text/event-stream"
 	}
+	// Match real runtime fingerprint: ai-sdk User-Agent, x-session-id, no x-mm-* headers.
 	h := http.Header{
 		"Authorization":   {"Bearer " + ticket.AccessToken},
 		"Content-Type":    {"application/json"},
 		"Accept":          {accept},
 		"Accept-Encoding": {"identity"},
-		"User-Agent":      {UserAgentApp},
+		"User-Agent":      {MaasEngineUserAgent},
 	}
-	if isAnthropic {
-		h.Set("anthropic-version", "2023-06-01")
+	if upProto == protoAnthropic {
+		h.Set("anthropic-version", AnthropicVersionHeader)
 	}
-	if sid := firstNonEmpty(deterministicSessionUUID(sessionSeed), ticket.SessionID); sid != "" {
-		h.Set("X-Session-Id", sid)
+	if sid := firstNonEmpty(normalizeDesktopSessionUUID(sessionSeed), ticket.SessionID); sid != "" {
+		h.Set("x-session-id", sid)
 	}
 	return h
 }
@@ -296,7 +302,10 @@ func (s *Service) classifyUpstreamError(status int, headers http.Header, body []
 	if isAuthStatus(status) {
 		return fault("invalid_auth", fmt.Sprintf("cpa-qwenwork: upstream authentication rejected (HTTP %d)", status), status)
 	}
-	if status == http.StatusBadRequest || status == http.StatusNotFound || status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity {
+	if isModelUnavailableError(status, body) {
+		return fault(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("cpa-qwenwork: model unavailable (HTTP %d)", status), status)
+	}
+	if status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity {
 		return fault(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("cpa-qwenwork: upstream request rejected (HTTP %d)", status), status)
 	}
 	return &pluginabi.Error{
@@ -304,6 +313,27 @@ func (s *Service) classifyUpstreamError(status int, headers http.Header, body []
 		Message:    fmt.Sprintf("cpa-qwenwork: upstream error (HTTP %d)", status),
 		HTTPStatus: status,
 		Retryable:  status >= 500,
+	}
+}
+
+func (s *Service) shouldFallbackAfterError(status int, body []byte, abiErr *pluginabi.Error) bool {
+	if isQuotaOrRateLimit(status, body) || isModelUnavailableError(status, body) || status >= 500 {
+		return true
+	}
+	return abiErr != nil && abiErr.Retryable
+}
+
+func (s *Service) recordUpstreamOutcome(cred ResolvedCredential, model string, status int, headers http.Header, body []byte) {
+	acctKey := cred.accountKey()
+	if isQuotaExhausted(status, body) {
+		s.invalidateWalletCache(acctKey)
+	}
+	if isQuotaOrRateLimit(status, body) {
+		s.recordModelRateLimit(acctKey, model, parseRetryAfterSeconds(headers))
+		return
+	}
+	if isModelUnavailableError(status, body) {
+		s.recordModelUnavailable(acctKey, model)
 	}
 }
 
@@ -321,17 +351,46 @@ func parseRetryAfterSeconds(headers http.Header) int {
 	return 0
 }
 
-func normalizeOpenAIResponseModel(raw []byte, displayModel string) []byte {
-	var m map[string]any
-	if json.Unmarshal(raw, &m) != nil || m == nil {
-		return raw
+func (s *Service) convertNonStreamResponse(raw []byte, upProto, clientProto wireProtocol, displayModel string) ([]byte, error) {
+	if upProto == clientProto {
+		switch clientProto {
+		case protoOpenAIChat:
+			return normalizeOpenAICompletionJSON(raw, displayModel)
+		default:
+			return rewriteModelFieldJSON(raw, displayModel), nil
+		}
 	}
-	m["model"] = displayModel
-	out, err := json.Marshal(m)
+
+	var oaiBytes []byte
+	var err error
+	switch upProto {
+	case protoAnthropic:
+		oaiBytes, err = anthropicResponseToOpenAI(raw, displayModel)
+	case protoOpenAIResponses:
+		oaiBytes, err = responsesJSONToOpenAI(raw, displayModel)
+	default:
+		oaiBytes, err = normalizeOpenAICompletionJSON(raw, displayModel)
+	}
 	if err != nil {
-		return raw
+		return nil, &pluginabi.Error{
+			Code:       "upstream_error",
+			Message:    "cpa-qwenwork: failed to translate upstream response",
+			HTTPStatus: http.StatusBadGateway,
+			Retryable:  true,
+		}
 	}
-	return out
+	if abiErr, ok := err.(*pluginabi.Error); ok && abiErr != nil {
+		return nil, abiErr
+	}
+
+	switch clientProto {
+	case protoAnthropic:
+		return openAIJSONToAnthropic(oaiBytes, displayModel)
+	case protoOpenAIResponses:
+		return openAIJSONToResponses(oaiBytes, displayModel)
+	default:
+		return oaiBytes, nil
+	}
 }
 
 func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, error) {
@@ -339,8 +398,8 @@ func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, e
 	if err != nil {
 		return pluginapi.ExecutorResponse{}, err
 	}
+	acctKey := prep.Cred.accountKey()
 
-	// Enforce Daily Credit Protection before touching upstream
 	if blocked, retrySec, reason := s.checkDailyCreditProtection(req.Callback, prep.Cred); blocked {
 		s.recordEvent(prep.Cred, prep.DisplayModel, prep.Candidates[0], false, "daily_credit_protected")
 		return pluginapi.ExecutorResponse{}, &pluginabi.Error{
@@ -353,26 +412,44 @@ func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, e
 		}
 	}
 
-	var lastErr error
-	for idx, candidate := range prep.Candidates {
-		format := s.lookupUpstreamFormat(prep.Cred.Provider, candidate)
-		endpointPath, rawBody, isAnthropic, err := buildUpstreamPayload(prep.OpenAIBody, candidate, format, prep.Effort, false)
-		if err != nil {
-			return pluginapi.ExecutorResponse{}, fault(pluginabi.ErrorCodeRequestScoped, "cpa-qwenwork: failed to encode payload", http.StatusBadRequest)
+	candidates, minRetrySec, allCooling := s.filterCoolingCandidates(acctKey, prep.Candidates)
+	if allCooling {
+		s.recordEvent(prep.Cred, prep.DisplayModel, prep.Candidates[0], false, "all_models_cooling (source=gateway)")
+		return pluginapi.ExecutorResponse{}, &pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           fmt.Sprintf("cpa-qwenwork: all candidate models cooling for %s (source=gateway)", prep.Cred.Label),
+			HTTPStatus:        http.StatusTooManyRequests,
+			Retryable:         true,
+			RetryAfterSeconds: minRetrySec,
 		}
+	}
+
+	var lastErr error
+	for idx, candidate := range candidates {
+		modelMeta := s.lookupModelMeta(prep.Cred.Provider, candidate)
+		endpointPath, bodyMap, upProto := s.buildUpstreamRequest(prep, modelMeta, candidate, false)
+		refKey := refModelKey(prep.Cred.Provider, candidate)
 
 		authRetried := false
+		rejectedCredID := ""
+		mended := 0
+
 		for {
-			ticket, err := s.ensureSession(req.Callback, prep.Cred)
+			rawBody, err := json.Marshal(bodyMap)
+			if err != nil {
+				return pluginapi.ExecutorResponse{}, fault(pluginabi.ErrorCodeRequestScoped, "cpa-qwenwork: failed to encode payload", http.StatusBadRequest)
+			}
+			ticket, err := s.ensureSession(req.Callback, prep.Cred, prep.SessionSeed, rejectedCredID)
 			if err != nil {
 				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, err.Error())
 				return pluginapi.ExecutorResponse{}, err
 			}
+			rejectedCredID = ""
 			base, err := s.resolveExecutionBase(ticket)
 			if err != nil {
 				return pluginapi.ExecutorResponse{}, err
 			}
-			h := buildMaaSHeaders(ticket, prep.SessionSeed, false, isAnthropic)
+			h := buildMaaSHeaders(ticket, prep.SessionSeed, false, upProto)
 			resp, err := s.doHTTP(req.Callback, http.MethodPost, base+endpointPath, h, rawBody)
 			if err != nil {
 				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, err.Error())
@@ -380,30 +457,37 @@ func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, e
 			}
 			if isAuthStatus(resp.StatusCode) && !isQuotaOrRateLimit(resp.StatusCode, resp.Body) && !authRetried {
 				authRetried = true
-				s.invalidateSession(prep.Cred)
+				rejectedCredID = ticket.CredentialID
+				s.invalidateSession(prep.Cred, prep.SessionSeed, ticket.CredentialID)
 				continue
 			}
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				lastErr = s.classifyUpstreamError(resp.StatusCode, resp.Headers, resp.Body)
-				// Try next fallback model if rate-limited or model unavailable
-				if idx+1 < len(prep.Candidates) && (isQuotaOrRateLimit(resp.StatusCode, resp.Body) || resp.StatusCode == http.StatusNotFound) {
+				if !isAuthStatus(resp.StatusCode) && mended < 2 && s.mendToolRefs(resp.Body, bodyMap, refKey) {
+					mended++
+					continue
+				}
+				s.recordUpstreamOutcome(prep.Cred, candidate, resp.StatusCode, resp.Headers, resp.Body)
+				abiErr := s.classifyUpstreamError(resp.StatusCode, resp.Headers, resp.Body)
+				lastErr = abiErr
+				if idx+1 < len(candidates) && s.shouldFallbackAfterError(resp.StatusCode, resp.Body, abiErr) {
 					break
 				}
 				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, fmt.Sprintf("HTTP %d", resp.StatusCode))
-				return pluginapi.ExecutorResponse{}, lastErr
+				return pluginapi.ExecutorResponse{}, abiErr
 			}
 
-			var outPayload []byte
-			if isAnthropic {
-				converted, convErr := anthropicResponseToOpenAI(resp.Body, prep.DisplayModel)
-				if convErr != nil {
-					return pluginapi.ExecutorResponse{}, fault("upstream_error", "cpa-qwenwork: failed to translate anthropic response", http.StatusBadGateway)
+			outPayload, convErr := s.convertNonStreamResponse(resp.Body, upProto, prep.ClientProto, prep.DisplayModel)
+			if convErr != nil {
+				abiErr := asABIError(convErr)
+				lastErr = abiErr
+				if idx+1 < len(candidates) && abiErr.Retryable {
+					break
 				}
-				outPayload = converted
-			} else {
-				outPayload = normalizeOpenAIResponseModel(resp.Body, prep.DisplayModel)
+				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, abiErr.Message)
+				return pluginapi.ExecutorResponse{}, abiErr
 			}
 
+			s.clearModelCooldown(acctKey, candidate)
 			s.recordEvent(prep.Cred, prep.DisplayModel, candidate, true, "ok")
 			return pluginapi.ExecutorResponse{
 				Payload: outPayload,
@@ -412,6 +496,230 @@ func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, e
 		}
 	}
 	return pluginapi.ExecutorResponse{}, lastErr
+}
+
+// ssePipeline converts upstream SSE (eventName, data) events into client-protocol SSE wire frames.
+type ssePipeline struct {
+	upProto     wireProtocol
+	clientProto wireProtocol
+	model       string
+
+	oaiNorm   *openAIStreamNormalizer
+	anthToOAI *anthropicSSETranslator
+	respToOAI *responsesSSEToOpenAITranslator
+	oaiToAnth *openAISSEToAnthropicTranslator
+	oaiToResp *openAISSEToResponsesTranslator
+	doneSent  bool
+}
+
+func newSSEPipeline(upProto, clientProto wireProtocol, displayModel string) *ssePipeline {
+	p := &ssePipeline{
+		upProto:     upProto,
+		clientProto: clientProto,
+		model:       displayModel,
+	}
+	if upProto == clientProto {
+		if upProto == protoOpenAIChat {
+			p.oaiNorm = newOpenAIStreamNormalizer(displayModel)
+		}
+		return p
+	}
+	switch upProto {
+	case protoAnthropic:
+		p.anthToOAI = newAnthropicSSETranslator(displayModel)
+	case protoOpenAIResponses:
+		p.respToOAI = newResponsesSSEToOpenAITranslator(displayModel)
+	default:
+		p.oaiNorm = newOpenAIStreamNormalizer(displayModel)
+	}
+	switch clientProto {
+	case protoAnthropic:
+		p.oaiToAnth = newOpenAISSEToAnthropicTranslator(displayModel)
+	case protoOpenAIResponses:
+		p.oaiToResp = newOpenAISSEToResponsesTranslator(displayModel)
+	}
+	return p
+}
+
+func (p *ssePipeline) feedEvent(eventName, data string) ([][]byte, error) {
+	if strings.TrimSpace(data) == "" {
+		return nil, nil
+	}
+	// Native passthrough for Anthropic & Responses
+	if p.upProto == p.clientProto && p.clientProto != protoOpenAIChat {
+		if data == "[DONE]" {
+			return nil, nil
+		}
+		var rewritten []byte
+		var err error
+		if p.clientProto == protoAnthropic {
+			rewritten, err = rewriteNativeAnthropicData(data, p.model)
+		} else {
+			rewritten, err = rewriteNativeResponsesData(eventName, data, p.model)
+		}
+		if err != nil {
+			return nil, err
+		}
+		var frame bytes.Buffer
+		if eventName != "" {
+			frame.WriteString("event: " + eventName + "\n")
+		}
+		frame.WriteString("data: ")
+		frame.Write(rewritten)
+		frame.WriteString("\n\n")
+		return [][]byte{frame.Bytes()}, nil
+	}
+
+	// Step 1: normalize or translate upstream into canonical OpenAI SSE JSON chunks
+	var oaiChunks [][]byte
+	var err error
+	switch p.upProto {
+	case protoAnthropic:
+		oaiChunks, err = p.anthToOAI.translateData(data)
+	case protoOpenAIResponses:
+		oaiChunks, err = p.respToOAI.translateData(eventName, data)
+	default:
+		oaiChunks, err = p.oaiNorm.processData(data)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Step 2: encode canonical OpenAI chunks into client wire protocol
+	var out [][]byte
+	for _, ch := range oaiChunks {
+		isDone := string(ch) == "[DONE]"
+		if isDone {
+			p.doneSent = true
+		}
+		switch p.clientProto {
+		case protoAnthropic:
+			out = append(out, p.oaiToAnth.pushData(ch)...)
+		case protoOpenAIResponses:
+			out = append(out, p.oaiToResp.pushData(ch)...)
+		default:
+			if isDone {
+				out = append(out, []byte("data: [DONE]\n\n"))
+			} else {
+				var frame bytes.Buffer
+				frame.WriteString("data: ")
+				frame.Write(ch)
+				frame.WriteString("\n\n")
+				out = append(out, frame.Bytes())
+			}
+		}
+	}
+	return out, nil
+}
+
+func (p *ssePipeline) finalize() [][]byte {
+	var out [][]byte
+	if p.upProto == protoOpenAIChat && p.oaiNorm != nil && !p.doneSent {
+		if flushed := p.oaiNorm.thought.flushDoc(p.model); flushed != nil {
+			if b, err := json.Marshal(flushed); err == nil {
+				switch p.clientProto {
+				case protoAnthropic:
+					out = append(out, p.oaiToAnth.pushData(b)...)
+				case protoOpenAIResponses:
+					out = append(out, p.oaiToResp.pushData(b)...)
+				default:
+					var frame bytes.Buffer
+					frame.WriteString("data: ")
+					frame.Write(b)
+					frame.WriteString("\n\n")
+					out = append(out, frame.Bytes())
+				}
+			}
+		}
+	}
+	if p.clientProto == protoAnthropic && p.oaiToAnth != nil {
+		out = append(out, p.oaiToAnth.finalize()...)
+	} else if p.clientProto == protoOpenAIResponses && p.oaiToResp != nil {
+		out = append(out, p.oaiToResp.finalize()...)
+	}
+	return out
+}
+
+type sseLineDecoder struct {
+	pending      []byte
+	currentEvent string
+	dataLines    []string
+}
+
+func (d *sseLineDecoder) push(chunk []byte, pipe *ssePipeline) ([][]byte, error) {
+	if len(chunk) == 0 {
+		return nil, nil
+	}
+	d.pending = append(d.pending, chunk...)
+	if len(d.pending) > maxSSELineBytes {
+		return nil, fault("upstream_error", "cpa-qwenwork: SSE line exceeded safety limit", http.StatusBadGateway)
+	}
+	var out [][]byte
+	for {
+		idx := bytes.IndexByte(d.pending, '\n')
+		if idx < 0 {
+			break
+		}
+		line := d.pending[:idx]
+		d.pending = d.pending[idx+1:]
+		frames, err := d.handleLine(line, pipe)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, frames...)
+	}
+	return out, nil
+}
+
+func (d *sseLineDecoder) flush(pipe *ssePipeline) ([][]byte, error) {
+	var out [][]byte
+	if len(d.pending) > 0 {
+		frames, err := d.handleLine(d.pending, pipe)
+		d.pending = nil
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, frames...)
+	}
+	if len(d.dataLines) > 0 {
+		data := strings.Join(d.dataLines, "\n")
+		ev := d.currentEvent
+		d.dataLines = nil
+		d.currentEvent = ""
+		frames, err := pipe.feedEvent(ev, data)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, frames...)
+	}
+	return out, nil
+}
+
+func (d *sseLineDecoder) handleLine(line []byte, pipe *ssePipeline) ([][]byte, error) {
+	trimmed := bytes.TrimRight(line, "\r")
+	if len(bytes.TrimSpace(trimmed)) == 0 {
+		if len(d.dataLines) == 0 {
+			d.currentEvent = ""
+			return nil, nil
+		}
+		data := strings.Join(d.dataLines, "\n")
+		ev := d.currentEvent
+		d.dataLines = nil
+		d.currentEvent = ""
+		return pipe.feedEvent(ev, data)
+	}
+	if bytes.HasPrefix(trimmed, []byte(":")) {
+		return nil, nil
+	}
+	if bytes.HasPrefix(trimmed, []byte("event:")) {
+		d.currentEvent = strings.TrimSpace(string(bytes.TrimPrefix(trimmed, []byte("event:"))))
+		return nil, nil
+	}
+	if bytes.HasPrefix(trimmed, []byte("data:")) {
+		val := strings.TrimPrefix(string(bytes.TrimPrefix(trimmed, []byte("data:"))), " ")
+		d.dataLines = append(d.dataLines, val)
+	}
+	return nil, nil
 }
 
 func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) {
@@ -423,6 +731,7 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 	if err != nil {
 		return nil, err
 	}
+	acctKey := prep.Cred.accountKey()
 
 	if blocked, retrySec, reason := s.checkDailyCreditProtection(req.Callback, prep.Cred); blocked {
 		s.recordEvent(prep.Cred, prep.DisplayModel, prep.Candidates[0], false, "daily_credit_protected")
@@ -436,33 +745,54 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 		}
 	}
 
+	candidates, minRetrySec, allCooling := s.filterCoolingCandidates(acctKey, prep.Candidates)
+	if allCooling {
+		s.recordEvent(prep.Cred, prep.DisplayModel, prep.Candidates[0], false, "all_models_cooling (source=gateway)")
+		return nil, &pluginabi.Error{
+			Code:              pluginabi.ErrorCodeTransientRateLimit,
+			Message:           fmt.Sprintf("cpa-qwenwork: all candidate models cooling for %s (source=gateway)", prep.Cred.Label),
+			HTTPStatus:        http.StatusTooManyRequests,
+			Retryable:         true,
+			RetryAfterSeconds: minRetrySec,
+		}
+	}
+
 	var (
 		up             upstreamStream
 		selectedModel  string
-		isAnthropicUp  bool
+		activePipe     *ssePipeline
+		activeDec      *sseLineDecoder
+		bufferedFrames [][]byte
+		upstreamDone   bool
 		lastErr        error
 		opened         bool
 	)
 
-	for idx, candidate := range prep.Candidates {
-		format := s.lookupUpstreamFormat(prep.Cred.Provider, candidate)
-		endpointPath, rawBody, isAnthropic, err := buildUpstreamPayload(prep.OpenAIBody, candidate, format, prep.Effort, true)
-		if err != nil {
-			return nil, fault(pluginabi.ErrorCodeRequestScoped, "cpa-qwenwork: failed to encode stream payload", http.StatusBadRequest)
-		}
+	for idx, candidate := range candidates {
+		modelMeta := s.lookupModelMeta(prep.Cred.Provider, candidate)
+		endpointPath, bodyMap, upProto := s.buildUpstreamRequest(prep, modelMeta, candidate, true)
+		refKey := refModelKey(prep.Cred.Provider, candidate)
 
 		authRetried := false
+		rejectedCredID := ""
+		mended := 0
+
 		for {
-			ticket, err := s.ensureSession(req.Callback, prep.Cred)
+			rawBody, err := json.Marshal(bodyMap)
+			if err != nil {
+				return nil, fault(pluginabi.ErrorCodeRequestScoped, "cpa-qwenwork: failed to encode stream payload", http.StatusBadRequest)
+			}
+			ticket, err := s.ensureSession(req.Callback, prep.Cred, prep.SessionSeed, rejectedCredID)
 			if err != nil {
 				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, err.Error())
 				return nil, err
 			}
+			rejectedCredID = ""
 			base, err := s.resolveExecutionBase(ticket)
 			if err != nil {
 				return nil, err
 			}
-			h := buildMaaSHeaders(ticket, prep.SessionSeed, true, isAnthropic)
+			h := buildMaaSHeaders(ticket, prep.SessionSeed, true, upProto)
 			cand, err := s.openUpstreamStream(req.Callback, base+endpointPath, h, rawBody)
 			if err != nil {
 				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, err.Error())
@@ -473,19 +803,97 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 				s.closeUpstreamStream(cand.ID)
 				if isAuthStatus(cand.Status) && !isQuotaOrRateLimit(cand.Status, errBody) && !authRetried {
 					authRetried = true
-					s.invalidateSession(prep.Cred)
+					rejectedCredID = ticket.CredentialID
+					s.invalidateSession(prep.Cred, prep.SessionSeed, ticket.CredentialID)
 					continue
 				}
-				lastErr = s.classifyUpstreamError(cand.Status, cand.Headers, errBody)
-				if idx+1 < len(prep.Candidates) && (isQuotaOrRateLimit(cand.Status, errBody) || cand.Status == http.StatusNotFound) {
+				if !isAuthStatus(cand.Status) && mended < 2 && s.mendToolRefs(errBody, bodyMap, refKey) {
+					mended++
+					continue
+				}
+				s.recordUpstreamOutcome(prep.Cred, candidate, cand.Status, cand.Headers, errBody)
+				abiErr := s.classifyUpstreamError(cand.Status, cand.Headers, errBody)
+				lastErr = abiErr
+				if idx+1 < len(candidates) && s.shouldFallbackAfterError(cand.Status, errBody, abiErr) {
 					break
 				}
 				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, fmt.Sprintf("HTTP %d", cand.Status))
-				return nil, lastErr
+				return nil, abiErr
 			}
+
+			// Pre-commit buffering: decode upstream SSE until at least one valid downstream
+			// frame is produced (or stream closes) so 200-then-SSE-error or contaminated </think>
+			// can trigger fallback or CPA account failover before committing response headers.
+			pipe := newSSEPipeline(upProto, prep.ClientProto, prep.DisplayModel)
+			dec := &sseLineDecoder{}
+			var preFrames [][]byte
+			var preErr error
+			eof := false
+			for len(preFrames) == 0 {
+				chunk, rErr := s.readUpstreamStream(cand.ID)
+				if rErr != nil {
+					preErr = classifyTransportError(rErr)
+					break
+				}
+				if len(chunk.Payload) > 0 {
+					frames, pErr := dec.push(chunk.Payload, pipe)
+					if pErr != nil {
+						preErr = pErr
+						break
+					}
+					preFrames = append(preFrames, frames...)
+				}
+				if chunk.Error != "" {
+					preErr = fault("upstream_error", "cpa-qwenwork: "+chunk.Error, http.StatusBadGateway)
+					break
+				}
+				if chunk.Done {
+					frames, fErr := dec.flush(pipe)
+					if fErr != nil {
+						preErr = fErr
+						break
+					}
+					preFrames = append(preFrames, frames...)
+					preFrames = append(preFrames, pipe.finalize()...)
+					eof = true
+					break
+				}
+			}
+
+			if preErr != nil {
+				s.closeUpstreamStream(cand.ID)
+				abiErr := asABIError(preErr)
+				s.recordUpstreamOutcome(prep.Cred, candidate, abiErr.HTTPStatus, cand.Headers, []byte(abiErr.Message))
+				lastErr = abiErr
+				if idx+1 < len(candidates) && s.shouldFallbackAfterError(abiErr.HTTPStatus, []byte(abiErr.Message), abiErr) {
+					break
+				}
+				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, abiErr.Message)
+				return nil, abiErr
+			}
+
+			if len(preFrames) == 0 && eof {
+				s.closeUpstreamStream(cand.ID)
+				emptyErr := &pluginabi.Error{
+					Code:       "upstream_empty_stream",
+					Message:    "cpa-qwenwork: upstream closed stream before emitting any output",
+					HTTPStatus: http.StatusBadGateway,
+					Retryable:  true,
+				}
+				lastErr = emptyErr
+				if idx+1 < len(candidates) {
+					break
+				}
+				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, emptyErr.Message)
+				return nil, emptyErr
+			}
+
 			up = cand
 			selectedModel = candidate
-			isAnthropicUp = isAnthropic
+			activePipe = pipe
+			activeDec = dec
+			bufferedFrames = preFrames
+			upstreamDone = eof
 			opened = true
 			break
 		}
@@ -509,8 +917,9 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 
 	go func() {
 		defer s.wg.Done()
-		streamErr := s.pumpSSE(up.ID, streamID, prep.DisplayModel, isAnthropicUp)
+		streamErr := s.pumpSSEBuffered(up.ID, streamID, activeDec, activePipe, bufferedFrames, upstreamDone)
 		if streamErr == nil {
+			s.clearModelCooldown(acctKey, selectedModel)
 			s.recordEvent(prep.Cred, prep.DisplayModel, selectedModel, true, "ok")
 		} else {
 			s.recordEvent(prep.Cred, prep.DisplayModel, selectedModel, false, streamErr.Error())
@@ -532,59 +941,28 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 	}, nil
 }
 
-func (s *Service) pumpSSE(upstreamID, downstreamID, displayModel string, isAnthropic bool) error {
+func (s *Service) pumpSSEBuffered(upstreamID, downstreamID string, dec *sseLineDecoder, pipe *ssePipeline, initial [][]byte, done bool) error {
 	defer s.releaseUpstreamStream(upstreamID)
-	var pending []byte
-	var anth *anthropicSSETranslator
-	if isAnthropic {
-		anth = newAnthropicSSETranslator(displayModel)
+	for _, f := range initial {
+		if err := s.emitStreamChunk(downstreamID, f); err != nil {
+			return err
+		}
 	}
-
-	flushLine := func(line []byte) error {
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 || bytes.HasPrefix(trimmed, []byte(":")) {
-			return nil
-		}
-		if !bytes.HasPrefix(trimmed, []byte("data:")) {
-			return nil
-		}
-		data := strings.TrimSpace(string(bytes.TrimPrefix(trimmed, []byte("data:"))))
-		if data == "" {
-			return nil
-		}
-		if isAnthropic {
-			for _, frame := range anth.translateData(data) {
-				if err := s.emitStreamChunk(downstreamID, frame); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		if data == "[DONE]" {
-			return s.emitStreamChunk(downstreamID, []byte("data: [DONE]\n\n"))
-		}
-		norm := normalizeOpenAIResponseModel([]byte(data), displayModel)
-		return s.emitStreamChunk(downstreamID, append(append([]byte("data: "), norm...), '\n', '\n'))
+	if done {
+		return nil
 	}
-
 	for {
 		chunk, err := s.readUpstreamStream(upstreamID)
 		if err != nil {
 			return classifyTransportError(err)
 		}
 		if len(chunk.Payload) > 0 {
-			pending = append(pending, chunk.Payload...)
-			if len(pending) > maxSSELineBytes {
-				return fault("upstream_error", "cpa-qwenwork: SSE line exceeded safety limit", http.StatusBadGateway)
+			frames, pErr := dec.push(chunk.Payload, pipe)
+			if pErr != nil {
+				return pErr
 			}
-			for {
-				idx := bytes.IndexByte(pending, '\n')
-				if idx < 0 {
-					break
-				}
-				line := pending[:idx]
-				pending = pending[idx+1:]
-				if err := flushLine(line); err != nil {
+			for _, f := range frames {
+				if err := s.emitStreamChunk(downstreamID, f); err != nil {
 					return err
 				}
 			}
@@ -593,8 +971,13 @@ func (s *Service) pumpSSE(upstreamID, downstreamID, displayModel string, isAnthr
 			return fault("upstream_error", "cpa-qwenwork: "+chunk.Error, http.StatusBadGateway)
 		}
 		if chunk.Done {
-			if len(pending) > 0 {
-				if err := flushLine(pending); err != nil {
+			frames, fErr := dec.flush(pipe)
+			if fErr != nil {
+				return fErr
+			}
+			frames = append(frames, pipe.finalize()...)
+			for _, f := range frames {
+				if err := s.emitStreamChunk(downstreamID, f); err != nil {
 					return err
 				}
 			}

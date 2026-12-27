@@ -129,10 +129,17 @@
       <span class="row">
         <button class="btn sm" onclick="startOAuth('qwenwork-intl')">+ 新增国际号 (Global)</button>
         <button class="btn sm ghost" onclick="startOAuth('qwenwork')">+ 新增国内号 (CN)</button>
+        <button class="btn sm ghost" onclick="openPATModal()">+ PAT 登录</button>
         <button class="btn sm ghost" onclick="openExportModal()">导出备份</button>
         <button class="btn sm ghost" onclick="openImportModal()">导入账号</button>
       </span>
     </h2>
+    <div id="cooldownBanner" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.35);">
+      <div class="row" style="justify-content:space-between;">
+        <span class="row" id="cooldownChips"></span>
+        <button class="btn sm ghost" onclick="clearCooldowns('','')">清除全部冷却</button>
+      </div>
+    </div>
     <div class="table-wrap">
       <table>
         <thead>
@@ -191,7 +198,7 @@
     <div class="table-wrap">
       <table>
         <thead>
-          <tr><th>启用</th><th>模型 ID</th><th>名称</th><th>上游协议</th><th>扣费倍率</th><th>默认思考档位</th></tr>
+          <tr><th>启用</th><th>模型 ID</th><th>名称</th><th>上游协议</th><th>扣费倍率</th><th>上下文</th><th>默认思考档位</th></tr>
         </thead>
         <tbody id="modelRows"></tbody>
       </table>
@@ -224,6 +231,38 @@
         <button class="btn sm ghost" onclick="openOAuthUrl()">新窗口打开</button>
         <button class="btn sm danger" onclick="closeOAuthModal()">关闭</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- PAT Login Modal -->
+<div class="modal-bg" id="patModal">
+  <div class="modal">
+    <h3>PAT 无头令牌登录</h3>
+    <div class="muted">通过官方 <code>/api/v1/jobToken/exchange</code> 使用 Personal Access Token 直接换取凭证入池，适合无浏览器环境。</div>
+    <div class="row">
+      <label class="muted">站点：</label>
+      <select id="patProvider">
+        <option value="qwenwork-intl">QwenWork Intl (Global)</option>
+        <option value="qwenwork">QwenWork (CN)</option>
+      </select>
+    </div>
+    <input type="text" id="patToken" placeholder="粘贴 Personal Access Token..." style="width:100%;"/>
+    <div class="row" style="justify-content:flex-end;">
+      <button class="btn sm" onclick="submitPATLogin()">换票并入池</button>
+      <button class="btn sm ghost" onclick="closePATModal()">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- Identity Switch Modal -->
+<div class="modal-bg" id="identityModal">
+  <div class="modal">
+    <h3 id="identityTitle">切换账号身份</h3>
+    <div class="muted">支持个人空间 (c) 与企业组织/团队 (biz) 热切换，切换后会自动作废旧会话与钱包缓存。</div>
+    <div id="identityList" style="display:flex;flex-direction:column;gap:8px;"></div>
+    <div class="row" style="justify-content:flex-end;">
+      <button class="btn sm ghost" onclick="closeIdentityModal()">关闭</button>
     </div>
   </div>
 </div>
@@ -350,14 +389,20 @@ function renderModels() {
     alSel.appendChild(opt1.cloneNode(true));
 
     const enabled = !disabled.has(m.id);
-    const isAnth = (m.format || "").includes("anthropic");
+    const fmt = (m.format || "");
+    const isAnth = fmt.includes("anthropic");
+    const isResp = fmt.includes("responses");
+    const protoBadge = isAnth ? "b-an" : "b-oa";
+    const protoText = isAnth ? "Anthropic" : (isResp ? "Responses" : "OpenAI");
+    const ctxK = m.context_length > 0 ? (m.context_length >= 1000000 ? (m.context_length / 1000000).toFixed(1).replace(/\.0$/, "") + "M" : Math.round(m.context_length / 1000) + "K") : "-";
     const tr = document.createElement("tr");
     tr.innerHTML = `
       <td><input type="checkbox" ${enabled ? "checked" : ""} onchange="toggleModel('${esc(m.id)}', this.checked)"/></td>
       <td class="mono">${esc(m.id)}</td>
       <td>${esc(m.display_name || m.id)}</td>
-      <td><span class="badge ${isAnth ? "b-an" : "b-oa"}">${isAnth ? "Anthropic" : "OpenAI"}</span></td>
+      <td><span class="badge ${protoBadge}">${protoText}</span></td>
       <td>${m.free ? '<span class="badge b-ok">FREE</span>' : m.price_factor + "x"}</td>
+      <td class="mono muted">${ctxK}</td>
       <td>
         <select onchange="setEffort('${esc(m.id)}', this.value)">
           ${["", "none", "low", "medium", "high", "xhigh"].map(e =>
@@ -411,9 +456,13 @@ function renderAccounts(accounts) {
       </td>
       <td>${a.successes || 0} / ${a.requests || 0}</td>
       <td>
-        <button class="btn sm ${a.disabled ? "ok" : "danger"}" onclick="patchAccount(${idx}, {disabled: ${!a.disabled}})">
-          ${a.disabled ? "启用" : "停用"}
-        </button>
+        <div class="row" style="gap:4px;">
+          <button class="btn sm ghost" onclick="pingAccount(${idx})">探活</button>
+          <button class="btn sm ghost" onclick="openIdentityModal(${idx})">身份</button>
+          <button class="btn sm ${a.disabled ? "ok" : "danger"}" onclick="patchAccount(${idx}, {disabled: ${!a.disabled}})">
+            ${a.disabled ? "启用" : "停用"}
+          </button>
+        </div>
       </td>`;
     tb.appendChild(tr);
   });
@@ -574,6 +623,138 @@ async function confirmImport() {
   }
 }
 
+function renderCooldowns(cooldowns) {
+  const banner = document.getElementById("cooldownBanner");
+  const chips = document.getElementById("cooldownChips");
+  if (!cooldowns || !cooldowns.length) {
+    banner.style.display = "none";
+    chips.innerHTML = "";
+    return;
+  }
+  banner.style.display = "block";
+  chips.innerHTML = "";
+  cooldowns.forEach(c => {
+    const el = document.createElement("span");
+    el.className = "badge b-warn";
+    el.textContent = `${c.account_key} × ${c.model} (${c.reason}, ${c.remaining_sec}s)`;
+    chips.appendChild(el);
+  });
+}
+
+async function clearCooldowns(accountKey, model) {
+  try {
+    await apiFetch("/cooldowns/clear", {
+      method: "POST",
+      body: JSON.stringify({ account_key: accountKey || "", model: model || "" })
+    });
+    toast("冷却已清除");
+    await refreshAll();
+  } catch (e) {
+    toast("清除失败: " + e.message);
+  }
+}
+
+async function pingAccount(idx) {
+  const a = state.accounts[idx];
+  if (!a) return;
+  try {
+    const r = await apiFetch("/accounts/ping", {
+      method: "POST",
+      body: JSON.stringify({ auth_index: a.auth_index })
+    });
+    toast(`${a.label} 探活: ${r.ok ? "OK" : "FAIL"} (HTTP ${r.status || 0}, ${r.latency_ms || 0}ms) ${r.detail || ""}`);
+  } catch (e) {
+    toast("探活失败: " + e.message);
+  }
+}
+
+function openPATModal() {
+  document.getElementById("patToken").value = "";
+  document.getElementById("patModal").classList.add("open");
+}
+function closePATModal() {
+  document.getElementById("patModal").classList.remove("open");
+}
+async function submitPATLogin() {
+  const provider = document.getElementById("patProvider").value;
+  const personalToken = document.getElementById("patToken").value.trim();
+  if (!personalToken) return;
+  try {
+    const r = await apiFetch("/login/pat", {
+      method: "POST",
+      body: JSON.stringify({ provider, personal_token: personalToken })
+    });
+    toast("PAT 入池成功: " + (r.label || r.file_name));
+    closePATModal();
+    await refreshAll();
+  } catch (e) {
+    toast("PAT 登录失败: " + e.message);
+  }
+}
+
+async function openIdentityModal(idx) {
+  const a = state.accounts[idx];
+  if (!a) return;
+  document.getElementById("identityTitle").textContent = "切换身份：" + (a.label || a.account_key);
+  const box = document.getElementById("identityList");
+  box.innerHTML = '<div class="muted">正在读取可用身份...</div>';
+  document.getElementById("identityModal").classList.add("open");
+  try {
+    const r = await apiFetch("/accounts/identities", {
+      method: "POST",
+      body: JSON.stringify({ auth_index: a.auth_index })
+    });
+    const list = r.identities || [];
+    if (!list.length) {
+      box.innerHTML = '<div class="muted">未返回可切换身份</div>';
+      return;
+    }
+    box.innerHTML = "";
+    list.forEach(it => {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.cssText = "justify-content:space-between;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--card2);";
+      const label = it.target === "c"
+        ? `个人空间 (${it.username || it.user_id})`
+        : `${it.org_name || it.org_id} / ${it.team_name || it.team_id}`;
+      row.innerHTML = `<span><strong>${esc(label)}</strong> ${it.current ? '<span class="badge b-ok">当前</span>' : ""}</span>`;
+      if (!it.current) {
+        const btn = document.createElement("button");
+        btn.className = "btn sm";
+        btn.textContent = "切换";
+        btn.onclick = () => switchIdentity(a.auth_index, it);
+        row.appendChild(btn);
+      }
+      box.appendChild(row);
+    });
+  } catch (e) {
+    box.innerHTML = `<div class="muted">读取失败: ${esc(e.message)}</div>`;
+  }
+}
+
+function closeIdentityModal() {
+  document.getElementById("identityModal").classList.remove("open");
+}
+
+async function switchIdentity(authIndex, item) {
+  try {
+    await apiFetch("/accounts/switch-identity", {
+      method: "POST",
+      body: JSON.stringify({
+        auth_index: authIndex,
+        target: item.target,
+        org_id: item.org_id || "",
+        team_id: item.team_id || ""
+      })
+    });
+    toast("身份切换成功");
+    closeIdentityModal();
+    await refreshAll();
+  } catch (e) {
+    toast("切换失败: " + e.message);
+  }
+}
+
 function closeTransferModal() {
   document.getElementById("transferModal").classList.remove("open");
 }
@@ -640,6 +821,7 @@ async function refreshAll() {
     state.accounts = dash.accounts || [];
     renderStrategy();
     renderModels();
+    renderCooldowns(dash.cooldowns || []);
     renderAccounts(state.accounts);
     renderEvents(dash.recent_events || []);
   } catch (e) {

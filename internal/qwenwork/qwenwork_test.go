@@ -397,11 +397,20 @@ func TestManagementPanelAndSettingsPersistence(t *testing.T) {
 
 func TestAnthropicSSETranslator(t *testing.T) {
 	tr := newAnthropicSSETranslator("qwen4-max")
-	tr.translateData(`{"type":"message_start","message":{"id":"msg_99","usage":{"input_tokens":12}}}`)
-	chunks1 := tr.translateData(`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`)
-	chunks2 := tr.translateData(`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"done"}}`)
-	tr.translateData(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`)
-	chunks3 := tr.translateData(`{"type":"message_stop"}`)
+	_, _ = tr.translateData(`{"type":"message_start","message":{"id":"msg_99","usage":{"input_tokens":12,"cache_read_input_tokens":40}}}`)
+	chunks1, err := tr.translateData(`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	chunks2, err := tr.translateData(`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"done"}}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	_, _ = tr.translateData(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`)
+	chunks3, err := tr.translateData(`{"type":"message_stop"}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	if len(chunks1) != 1 || !strings.Contains(string(chunks1[0]), `"reasoning_content":"plan"`) {
 		t.Fatalf("expected thinking chunk, got %s", string(chunks1[0]))
@@ -411,6 +420,9 @@ func TestAnthropicSSETranslator(t *testing.T) {
 	}
 	if len(chunks3) != 2 || !strings.Contains(string(chunks3[1]), "[DONE]") {
 		t.Fatalf("expected final chunk + [DONE], got %d chunks", len(chunks3))
+	}
+	if !strings.Contains(string(chunks3[0]), `"cached_tokens":40`) || !strings.Contains(string(chunks3[0]), `"prompt_tokens":52`) {
+		t.Fatalf("expected cache read tokens aggregated in final usage, got %s", string(chunks3[0]))
 	}
 }
 

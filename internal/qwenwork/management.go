@@ -29,6 +29,11 @@ const (
 	routeAccountPatch   = ManagementBasePath + "/accounts/patch"
 	routeLoginStart     = ManagementBasePath + "/login/start"
 	routeLoginPoll      = ManagementBasePath + "/login/poll"
+	routeLoginPAT       = ManagementBasePath + "/login/pat"
+	routeAccountPing    = ManagementBasePath + "/accounts/ping"
+	routeIdentities     = ManagementBasePath + "/accounts/identities"
+	routeSwitchIdentity = ManagementBasePath + "/accounts/switch-identity"
+	routeCooldownsClear = ManagementBasePath + "/cooldowns/clear"
 	routeTransferExport = ManagementBasePath + "/transfer/export"
 	routeTransferImport = ManagementBasePath + "/transfer/import"
 	routePanel          = ResourceBasePath + "/panel"
@@ -45,8 +50,13 @@ func (s *Service) managementRoutes() map[string]any {
 			{"method": "GET", "path": routeModels},
 			{"method": "POST", "path": routeWalletsRefresh},
 			{"method": "POST", "path": routeAccountPatch},
+			{"method": "POST", "path": routeAccountPing},
+			{"method": "POST", "path": routeIdentities},
+			{"method": "POST", "path": routeSwitchIdentity},
+			{"method": "POST", "path": routeCooldownsClear},
 			{"method": "POST", "path": routeLoginStart},
 			{"method": "GET", "path": routeLoginPoll},
+			{"method": "POST", "path": routeLoginPAT},
 			{"method": "POST", "path": routeTransferExport},
 			{"method": "POST", "path": routeTransferImport},
 		},
@@ -237,6 +247,126 @@ func (s *Service) handleManagement(req pluginapi.ManagementRequest, callbackID s
 			"message": res.Message,
 		}), nil
 
+	case routeLoginPAT:
+		if req.Method != http.MethodPost {
+			return jsonResponse(http.StatusMethodNotAllowed, map[string]string{"error": "POST required"}), nil
+		}
+		var body struct {
+			Provider      string `json:"provider"`
+			PersonalToken string `json:"personal_token"`
+		}
+		if err := json.Unmarshal(req.Body, &body); err != nil {
+			return jsonResponse(http.StatusBadRequest, map[string]string{"error": "invalid PAT JSON"}), nil
+		}
+		doc, fileName, err := s.exchangePersonalAccessToken(callbackID, body.Provider, body.PersonalToken)
+		if err != nil {
+			abiErr := asABIError(err)
+			return jsonResponse(abiErr.HTTPStatus, map[string]string{"error": abiErr.Message}), nil
+		}
+		rawDoc, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return jsonResponse(http.StatusInternalServerError, map[string]string{"error": err.Error()}), nil
+		}
+		if err := s.hostSaveAuth(fileName, rawDoc); err != nil {
+			return jsonResponse(http.StatusBadGateway, map[string]string{"error": err.Error()}), nil
+		}
+		return jsonResponse(http.StatusOK, map[string]any{
+			"status":    "success",
+			"provider":  doc.Provider,
+			"label":     doc.Label,
+			"file_name": fileName,
+		}), nil
+
+	case routeAccountPing:
+		if req.Method != http.MethodPost {
+			return jsonResponse(http.StatusMethodNotAllowed, map[string]string{"error": "POST required"}), nil
+		}
+		var body struct {
+			AuthIndex string `json:"auth_index"`
+		}
+		if err := json.Unmarshal(req.Body, &body); err != nil || strings.TrimSpace(body.AuthIndex) == "" {
+			return jsonResponse(http.StatusBadRequest, map[string]string{"error": "auth_index required"}), nil
+		}
+		lat, status, detail, err := s.pingAccount(callbackID, strings.TrimSpace(body.AuthIndex))
+		if err != nil {
+			return jsonResponse(http.StatusOK, map[string]any{
+				"ok":         false,
+				"latency_ms": lat,
+				"status":     status,
+				"detail":     detail,
+			}), nil
+		}
+		return jsonResponse(http.StatusOK, map[string]any{
+			"ok":         status >= 200 && status < 300,
+			"latency_ms": lat,
+			"status":     status,
+			"detail":     detail,
+		}), nil
+
+	case routeIdentities:
+		if req.Method != http.MethodPost {
+			return jsonResponse(http.StatusMethodNotAllowed, map[string]string{"error": "POST required"}), nil
+		}
+		var body struct {
+			AuthIndex string `json:"auth_index"`
+		}
+		if err := json.Unmarshal(req.Body, &body); err != nil || strings.TrimSpace(body.AuthIndex) == "" {
+			return jsonResponse(http.StatusBadRequest, map[string]string{"error": "auth_index required"}), nil
+		}
+		rec, err := s.hostGetAuth(strings.TrimSpace(body.AuthIndex))
+		if err != nil {
+			return jsonResponse(http.StatusBadGateway, map[string]string{"error": err.Error()}), nil
+		}
+		cred, err := s.resolveCredential(rec.JSON, "")
+		if err != nil {
+			abiErr := asABIError(err)
+			return jsonResponse(abiErr.HTTPStatus, map[string]string{"error": abiErr.Message}), nil
+		}
+		items, err := s.fetchAuthIdentities(callbackID, cred)
+		if err != nil {
+			abiErr := asABIError(err)
+			return jsonResponse(abiErr.HTTPStatus, map[string]string{"error": abiErr.Message}), nil
+		}
+		return jsonResponse(http.StatusOK, map[string]any{"identities": items}), nil
+
+	case routeSwitchIdentity:
+		if req.Method != http.MethodPost {
+			return jsonResponse(http.StatusMethodNotAllowed, map[string]string{"error": "POST required"}), nil
+		}
+		var body struct {
+			AuthIndex string `json:"auth_index"`
+			Target    string `json:"target"`
+			OrgID     string `json:"org_id"`
+			TeamID    string `json:"team_id"`
+		}
+		if err := json.Unmarshal(req.Body, &body); err != nil || strings.TrimSpace(body.AuthIndex) == "" {
+			return jsonResponse(http.StatusBadRequest, map[string]string{"error": "auth_index and target required"}), nil
+		}
+		doc, err := s.switchAuthIdentity(callbackID, strings.TrimSpace(body.AuthIndex), body.Target, body.OrgID, body.TeamID)
+		if err != nil {
+			abiErr := asABIError(err)
+			return jsonResponse(abiErr.HTTPStatus, map[string]string{"error": abiErr.Message}), nil
+		}
+		return jsonResponse(http.StatusOK, map[string]any{
+			"status":          "ok",
+			"is_biz":          doc.IsBiz,
+			"organization_id": doc.OrganizationID,
+			"team_id":         doc.TeamID,
+			"plan_name":       doc.PlanName,
+		}), nil
+
+	case routeCooldownsClear:
+		if req.Method != http.MethodPost {
+			return jsonResponse(http.StatusMethodNotAllowed, map[string]string{"error": "POST required"}), nil
+		}
+		var body struct {
+			AccountKey string `json:"account_key"`
+			Model      string `json:"model"`
+		}
+		_ = json.Unmarshal(req.Body, &body)
+		s.clearCooldownEntry(body.AccountKey, body.Model)
+		return jsonResponse(http.StatusOK, map[string]any{"status": "ok"}), nil
+
 	case routeTransferExport:
 		if req.Method != http.MethodPost {
 			return jsonResponse(http.StatusMethodNotAllowed, map[string]string{"error": "POST required"}), nil
@@ -333,6 +463,7 @@ func (s *Service) buildDashboardSnapshot() map[string]any {
 		"accounts":        accounts,
 		"wallets":         wallets,
 		"stats":           stats,
+		"cooldowns":       s.listActiveCooldowns(),
 		"recent_events":   events,
 	}
 }

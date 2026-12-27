@@ -13,16 +13,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const (
-	deviceSelectPath      = "/device/selectAccounts"
-	deviceTokenPollPath   = "/api/v1/deviceToken/poll"
+	deviceSelectPath       = "/device/selectAccounts"
+	deviceTokenPollPath    = "/api/v1/deviceToken/poll"
 	deviceTokenRefreshPath = "/api/v1/deviceToken/refresh"
-	accountContextPath    = "/api/v1/adapter/user/account-context?include=user,plan,quota"
-	loginSessionTTL       = 10 * time.Minute
-	spentRefreshTTL       = 3 * time.Minute
+	patExchangePath        = "/api/v1/jobToken/exchange"
+	authIdentitiesPath     = "/api/v1/adapter/auth/identities"
+	authSwitchPath         = "/api/v1/adapter/auth/switch"
+	pingPath               = "/algo/api/v1/ping"
+	accountContextPath     = "/api/v1/adapter/user/account-context?include=user,plan,quota"
+	loginSessionTTL        = 10 * time.Minute
+	spentRefreshTTL        = 3 * time.Minute
 )
 
 // CredentialFile is the JSON structure persisted in CPA's oauth auth directory.
@@ -77,7 +82,7 @@ type ResolvedCredential struct {
 }
 
 func (c ResolvedCredential) cacheKey() string {
-	h := sha256.Sum256([]byte(c.Provider + "|" + c.Origin + "|" + c.UID + "|" + c.Token))
+	h := sha256.Sum256([]byte(c.Provider + "|" + c.Origin + "|" + c.UID + "|" + c.OrganizationID + "|" + c.TeamID + "|" + c.Token))
 	return hex.EncodeToString(h[:12])
 }
 
@@ -86,12 +91,12 @@ func (c ResolvedCredential) accountKey() string {
 }
 
 type loginSession struct {
-	State      string
-	Site       SiteProfile
-	Verifier   string
-	MachineID  string
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
+	State     string
+	Site      SiteProfile
+	Verifier  string
+	MachineID string
+	CreatedAt time.Time
+	ExpiresAt time.Time
 }
 
 type spentRefresh struct {
@@ -117,26 +122,36 @@ func generatePKCE() (verifier, challenge string) {
 }
 
 func desktopHeaders(token string) http.Header {
-	arch := "x64"
-	if runtime.GOARCH == "arm64" {
+	arch := runtime.GOARCH
+	switch arch {
+	case "amd64":
+		arch = "x64"
+	case "386":
+		arch = "ia32"
+	case "arm64":
 		arch = "arm64"
 	}
 	platform := runtime.GOOS
-	if platform == "darwin" {
+	switch platform {
+	case "windows":
+		platform = "win32"
+	case "darwin":
 		platform = "darwin"
+	case "linux", "android":
+		platform = "linux"
 	}
-	h := http.Header{
-		"Accept":                     {"application/json"},
-		"Content-Type":               {"application/json"},
-		"User-Agent":                 {UserAgentApp},
-		"X-Request-Id":               {randomUUID()},
-		"X-Qwenwork-Version":         {ClientVersion},
-		"X-Qwenwork-Release-Version": {ReleaseVersion},
-		"X-Qwenwork-Build":           {ClientBuild},
-		"X-Qwenwork-Channel":         {"stable"},
-		"X-Qwenwork-Platform":        {platform},
-		"X-Qwenwork-Arch":            {arch},
-	}
+	h := make(http.Header)
+	h.Set("Accept", "application/json")
+	h.Set("Content-Type", "application/json")
+	h.Set("User-Agent", UserAgentApp)
+	h.Set("X-Request-Id", randomUUID())
+	h.Set("X-QwenWork-Version", ClientVersion)
+	h.Set("X-QwenWork-Release-Version", ReleaseVersion)
+	h.Set("X-QwenWork-Build", ClientBuild)
+	h.Set("X-QwenWork-Channel", "stable")
+	h.Set("X-QwenWork-Platform", platform)
+	h.Set("X-QwenWork-Arch", arch)
+	h.Set("X-QwenWork-App-Mode", "general")
 	if strings.TrimSpace(token) != "" {
 		h.Set("Authorization", "Bearer "+strings.TrimSpace(token))
 	}
@@ -568,8 +583,264 @@ func (s *Service) refreshAuth(req pluginapi.AuthRefreshRequest, callbackID strin
 
 	s.mu.Lock()
 	s.spent[rtKey] = spentRefresh{Result: result, CreatedAt: now}
-	delete(s.sessions, cred.cacheKey())
 	s.mu.Unlock()
+	s.invalidateAccountCaches(cred)
 
 	return result, nil
+}
+
+// IdentityItem represents a selectable personal or enterprise organization identity.
+type IdentityItem struct {
+	Target        string `json:"target"` // "c" | "biz"
+	UserID        string `json:"user_id"`
+	Username      string `json:"username"`
+	OrgID         string `json:"org_id,omitempty"`
+	OrgName       string `json:"org_name,omitempty"`
+	TeamID        string `json:"team_id,omitempty"`
+	TeamName      string `json:"team_name,omitempty"`
+	Role          string `json:"role,omitempty"`
+	Status        string `json:"status,omitempty"`
+	HasActivePlan bool   `json:"has_active_plan"`
+	Current       bool   `json:"current"`
+}
+
+func decodeJWTClaims(token string) map[string]any {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil
+	}
+	var claims map[string]any
+	if json.Unmarshal(raw, &claims) != nil {
+		return nil
+	}
+	return claims
+}
+
+func (s *Service) exchangePersonalAccessToken(callbackID, provider, pat string) (CredentialFile, string, error) {
+	pat = strings.TrimSpace(pat)
+	if pat == "" {
+		return CredentialFile{}, "", fault(pluginabi.ErrorCodeRequestScoped, "cpa-qwenwork: personal_token is required", http.StatusBadRequest)
+	}
+	site, ok := SiteForProvider(firstNonEmpty(provider, ProviderIntl))
+	if !ok {
+		site = SiteIntl
+	}
+	payload, _ := json.Marshal(map[string]string{"personal_token": pat})
+	resp, err := s.doHTTP(callbackID, http.MethodPost, site.Origin+patExchangePath, desktopHeaders(""), payload)
+	if err != nil {
+		return CredentialFile{}, "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return CredentialFile{}, "", fault("invalid_auth", fmt.Sprintf("cpa-qwenwork: PAT exchange rejected (HTTP %d)", resp.StatusCode), resp.StatusCode)
+	}
+	now := s.now()
+	tok, refresh, exp := extractTokenTuple(resp.Body, now)
+	if tok == "" {
+		return CredentialFile{}, "", fault("upstream_error", "cpa-qwenwork: PAT response missing token", http.StatusBadGateway)
+	}
+	claims := decodeJWTClaims(tok)
+	ctxData := s.fetchAccountContext(callbackID, site.Origin, tok)
+	uid := firstNonEmpty(ctxData.UserID, asString(claims["user_id"]), asString(claims["sub"]), randomUUID())
+	label := firstNonEmpty(ctxData.Name, asString(claims["username"]), ctxData.Email, asString(claims["email"]), uid)
+	orgID := firstNonEmpty(ctxData.OrgID, asString(claims["biz_org_id"]), asString(claims["org_id"]))
+	teamID := firstNonEmpty(ctxData.TeamID, asString(claims["team_id"]))
+	isBiz := ctxData.IsBiz || (orgID != "" && teamID != "")
+
+	doc := CredentialFile{
+		Type:                   site.ProviderID,
+		Provider:               site.ProviderID,
+		OAuthProvider:          site.ProviderID,
+		AuthKind:               "oauth",
+		AccountID:              site.ProviderID + "-" + uid,
+		UID:                    uid,
+		Name:                   label,
+		DisplayName:            label,
+		Label:                  label,
+		Email:                  firstNonEmpty(ctxData.Email, asString(claims["email"])),
+		Origin:                 site.Origin,
+		MachineID:              randomUUID(),
+		Token:                  tok,
+		RefreshToken:           refresh,
+		ExpiresAt:              exp.Format(time.RFC3339),
+		LastRefresh:            now.UTC().Format(time.RFC3339),
+		UpdatedAt:              now.UTC().Format(time.RFC3339),
+		RefreshIntervalSeconds: RefreshLeadSeconds,
+		KeySource:              "pat",
+		OrganizationID:         orgID,
+		TeamID:                 teamID,
+		IsBiz:                  isBiz,
+		PlanName:               ctxData.PlanName,
+	}
+	fileName := fmt.Sprintf("%s-%s.json", site.ProviderID, uid)
+	return doc, fileName, nil
+}
+
+func (s *Service) fetchAuthIdentities(callbackID string, cred ResolvedCredential) ([]IdentityItem, error) {
+	resp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+authIdentitiesPath, desktopHeaders(cred.Token), nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fault("upstream_error", fmt.Sprintf("cpa-qwenwork: auth/identities returned HTTP %d", resp.StatusCode), resp.StatusCode)
+	}
+	var raw map[string]any
+	if json.Unmarshal(resp.Body, &raw) != nil || raw == nil {
+		return nil, fault("upstream_error", "cpa-qwenwork: malformed identities response", http.StatusBadGateway)
+	}
+	data := raw
+	if d, ok := raw["data"].(map[string]any); ok && d != nil {
+		data = d
+	}
+
+	out := []IdentityItem{}
+	if personal, ok := data["c_site_user"].(map[string]any); ok && personal != nil {
+		uid := firstNonEmpty(asString(personal["user_id"]), asString(personal["id"]), cred.UID)
+		hasPlan, _ := personal["has_active_plan"].(bool)
+		out = append(out, IdentityItem{
+			Target:        "c",
+			UserID:        uid,
+			Username:      firstNonEmpty(asString(personal["username"]), asString(personal["name"]), uid),
+			Status:        "active",
+			HasActivePlan: hasPlan,
+			Current:       !cred.IsBiz,
+		})
+	}
+	if list, ok := data["identities"].([]any); ok {
+		for _, item := range list {
+			m, ok := item.(map[string]any)
+			if !ok || m == nil {
+				continue
+			}
+			uid := firstNonEmpty(asString(m["user_id"]), asString(m["userId"]))
+			orgID := firstNonEmpty(asString(m["org_id"]), asString(m["orgId"]))
+			teamID := firstNonEmpty(asString(m["team_id"]), asString(m["teamId"]))
+			orgType := strings.ToLower(firstNonEmpty(asString(m["org_type"]), asString(m["orgType"])))
+			target := "biz"
+			if asString(m["target"]) == "c" || orgType == "personal" || (orgID == "" && teamID == "") {
+				target = "c"
+			}
+			if target == "c" && len(out) > 0 && out[0].Target == "c" {
+				continue
+			}
+			if target == "biz" && (orgID == "" || teamID == "") {
+				continue
+			}
+			current := false
+			if target == "c" {
+				current = !cred.IsBiz
+			} else {
+				current = cred.IsBiz && (cred.TeamID == teamID || (cred.TeamID == "" && cred.OrganizationID == orgID))
+			}
+			hasPlan, _ := m["has_active_plan"].(bool)
+			out = append(out, IdentityItem{
+				Target:        target,
+				UserID:        uid,
+				Username:      firstNonEmpty(asString(m["username"]), asString(m["name"]), uid),
+				OrgID:         orgID,
+				OrgName:       firstNonEmpty(asString(m["org_name"]), asString(m["orgName"])),
+				TeamID:        teamID,
+				TeamName:      firstNonEmpty(asString(m["team_name"]), asString(m["teamName"])),
+				Role:          asString(m["role"]),
+				Status:        firstNonEmpty(asString(m["status"]), "active"),
+				HasActivePlan: hasPlan,
+				Current:       current,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) switchAuthIdentity(callbackID, authIndex, target, orgID, teamID string) (CredentialFile, error) {
+	rec, err := s.hostGetAuth(authIndex)
+	if err != nil {
+		return CredentialFile{}, err
+	}
+	var doc CredentialFile
+	if len(rec.JSON) == 0 || json.Unmarshal(rec.JSON, &doc) != nil {
+		return CredentialFile{}, fault("invalid_auth", "cpa-qwenwork: malformed stored credential JSON", http.StatusBadRequest)
+	}
+	cred, err := s.resolveCredential(rec.JSON, "")
+	if err != nil {
+		return CredentialFile{}, err
+	}
+	target = strings.ToLower(strings.TrimSpace(target))
+	if target != "c" && target != "biz" {
+		return CredentialFile{}, fault(pluginabi.ErrorCodeRequestScoped, "cpa-qwenwork: target must be 'c' or 'biz'", http.StatusBadRequest)
+	}
+	reqBody := map[string]any{"target": target}
+	if target == "biz" {
+		if strings.TrimSpace(orgID) == "" || strings.TrimSpace(teamID) == "" {
+			return CredentialFile{}, fault(pluginabi.ErrorCodeRequestScoped, "cpa-qwenwork: org_id and team_id are required for biz identity", http.StatusBadRequest)
+		}
+		reqBody["org_id"] = strings.TrimSpace(orgID)
+		reqBody["team_id"] = strings.TrimSpace(teamID)
+	}
+	rawReq, _ := json.Marshal(reqBody)
+	resp, err := s.doHTTP(callbackID, http.MethodPost, cred.Origin+authSwitchPath, desktopHeaders(cred.Token), rawReq)
+	if err != nil {
+		return CredentialFile{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return CredentialFile{}, fault("upstream_error", fmt.Sprintf("cpa-qwenwork: auth/switch returned HTTP %d", resp.StatusCode), resp.StatusCode)
+	}
+	now := s.now()
+	newTok, newRefresh, newExp := extractTokenTuple(resp.Body, now)
+	if newTok == "" {
+		return CredentialFile{}, fault("upstream_error", "cpa-qwenwork: auth/switch response missing token", http.StatusBadGateway)
+	}
+	ctxData := s.fetchAccountContext(callbackID, cred.Origin, newTok)
+	doc.Token = newTok
+	doc.AccessToken = ""
+	if newRefresh != "" {
+		doc.RefreshToken = newRefresh
+	}
+	doc.ExpiresAt = newExp.Format(time.RFC3339)
+	doc.LastRefresh = now.UTC().Format(time.RFC3339)
+	doc.UpdatedAt = now.UTC().Format(time.RFC3339)
+	doc.IsBiz = target == "biz"
+	if target == "c" {
+		doc.OrganizationID = ""
+		doc.TeamID = ""
+	} else {
+		doc.OrganizationID = firstNonEmpty(ctxData.OrgID, strings.TrimSpace(orgID))
+		doc.TeamID = firstNonEmpty(ctxData.TeamID, strings.TrimSpace(teamID))
+	}
+	if ctxData.PlanName != "" {
+		doc.PlanName = ctxData.PlanName
+	}
+	updated, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return CredentialFile{}, err
+	}
+	if err := s.hostSaveAuth(rec.Name, updated); err != nil {
+		return CredentialFile{}, err
+	}
+	s.invalidateAccountCaches(cred)
+	return doc, nil
+}
+
+func (s *Service) pingAccount(callbackID, authIndex string) (latencyMs int64, status int, detail string, err error) {
+	rec, err := s.hostGetAuth(authIndex)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	cred, err := s.resolveCredential(rec.JSON, "")
+	if err != nil {
+		return 0, 0, "", err
+	}
+	start := time.Now()
+	resp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+pingPath, desktopHeaders(cred.Token), nil)
+	latencyMs = time.Since(start).Milliseconds()
+	if err != nil {
+		return latencyMs, 0, err.Error(), err
+	}
+	detail = truncateMsg(string(resp.Body), 120)
+	if detail == "" {
+		detail = http.StatusText(resp.StatusCode)
+	}
+	return latencyMs, resp.StatusCode, detail, nil
 }
