@@ -1,5 +1,5 @@
-PLUGIN_ID := cpa-qwenwork
-VERSION ?= 0.3.0
+PLUGIN_ID := cpa-qwenwork-intl
+VERSION ?= 0.3.1
 GOOS ?= $(shell go env GOOS)
 GOARCH ?= $(shell go env GOARCH)
 PLUGIN_EXT := $(if $(filter darwin,$(GOOS)),dylib,$(if $(filter windows,$(GOOS)),dll,so))

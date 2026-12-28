@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	PluginID         = "cpa-qwenwork"
+	PluginID         = "cpa-qwenwork-intl"
 	PluginName       = "CPA QwenWork"
 	PluginAuthor     = "thelazylancer"
 	PluginGitHubRepo = "https://github.com/thelazylancer/cpa-qwenwork"

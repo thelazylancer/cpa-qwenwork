@@ -13,7 +13,7 @@ import (
 
 const runtimeConfigFileName = "cpa-qwenwork.config.json"
 
-// YAMLConfig holds static settings declared under plugins.configs.cpa-qwenwork in CPA config.yaml.
+// YAMLConfig holds static settings declared under plugins.configs.cpa-qwenwork-intl in CPA config.yaml.
 type YAMLConfig struct {
 	ModelPrefix           string            `yaml:"model_prefix"`
 	BaseURL               string            `yaml:"base_url"`

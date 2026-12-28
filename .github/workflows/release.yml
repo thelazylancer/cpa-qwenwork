@@ -64,17 +64,17 @@ jobs:
           mkdir -p dist
           go build -buildvcs=false -trimpath -buildmode=c-shared \
             -ldflags "-s -w -X main.version=${VERSION}" \
-            -o "dist/cpa-qwenwork.${{ matrix.ext }}" .
-          rm -f dist/cpa-qwenwork.h
-          ARCHIVE="cpa-qwenwork_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
+            -o "dist/cpa-qwenwork-intl.${{ matrix.ext }}" .
+          rm -f dist/cpa-qwenwork-intl.h
+          ARCHIVE="cpa-qwenwork-intl_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
           if [ "${{ matrix.goos }}" = "windows" ]; then
-            pwsh -Command "Compress-Archive -Path dist/cpa-qwenwork.dll,LICENSE,NOTICE.md,README.md -DestinationPath dist/${ARCHIVE}"
+            pwsh -Command "Compress-Archive -Path dist/cpa-qwenwork-intl.dll,LICENSE,NOTICE.md,README.md -DestinationPath dist/${ARCHIVE}"
           else
-            zip -j "dist/${ARCHIVE}" "dist/cpa-qwenwork.${{ matrix.ext }}" LICENSE NOTICE.md README.md
+            zip -j "dist/${ARCHIVE}" "dist/cpa-qwenwork-intl.${{ matrix.ext }}" LICENSE NOTICE.md README.md
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: cpa-qwenwork-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: cpa-qwenwork-intl-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*.zip
 
   publish:

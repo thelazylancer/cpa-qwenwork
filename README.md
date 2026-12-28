@@ -40,14 +40,14 @@
 
 从 [Releases](https://github.com/thelazylancer/cpa-qwenwork/releases) 下载对应架构的压缩包并解压得到动态库：
 
-- Linux：`cpa-qwenwork.so`
-- macOS：`cpa-qwenwork.dylib`
-- Windows：`cpa-qwenwork.dll`
+- Linux：`cpa-qwenwork-intl.so`
+- macOS：`cpa-qwenwork-intl.dylib`
+- Windows：`cpa-qwenwork-intl.dll`
 
 放到 CLIProxyAPI 插件目录：
 
 ```text
-<CPA 数据目录>/plugins/<goos>/<goarch>/cpa-qwenwork.<ext>
+<CPA 数据目录>/plugins/<goos>/<goarch>/cpa-qwenwork-intl.<ext>
 ```
 
 ### 2. 在 `config.yaml` 中启用
@@ -56,7 +56,7 @@
 plugins:
   enabled: true
   configs:
-    cpa-qwenwork:
+    cpa-qwenwork-intl:
       enabled: true
       # model_prefix: ""                # 可选前缀，留空直接暴露原始模型 ID / 别名
       # daily_credit_protection: true   # 开启每日积分保护（默认 false，可在面板随时热切换）

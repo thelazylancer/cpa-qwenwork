@@ -285,9 +285,10 @@
 
 <script>
 const API_BASE = (() => {
-  const m = location.pathname.match(/^(.*)\/v0\/resource\/plugins\/cpa-qwenwork\/panel/);
+  const m = location.pathname.match(/^(.*)\/v0\/resource\/plugins\/([^/]+)\/panel/);
   const prefix = m ? m[1] : "";
-  return prefix + "/v0/management/plugins/cpa-qwenwork";
+  const pluginId = m ? m[2] : "cpa-qwenwork-intl";
+  return prefix + "/v0/management/plugins/" + pluginId;
 })();
 
 let state = {

@@ -69,7 +69,7 @@ import (
 	"github.com/thelazylancer/cpa-qwenwork/internal/qwenwork"
 )
 
-var version = "0.3.0"
+var version = "0.3.1"
 
 var svc = qwenwork.NewService(callHost, version)
 
