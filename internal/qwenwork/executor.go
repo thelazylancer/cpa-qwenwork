@@ -449,7 +449,7 @@ func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, e
 			if err != nil {
 				return pluginapi.ExecutorResponse{}, err
 			}
-			h := buildMaaSHeaders(ticket, prep.SessionSeed, false, upProto)
+			h := buildMaaSHeaders(ticket, normalizeAccountSessionUUID(prep.Cred.accountKey(), prep.SessionSeed), false, upProto)
 			resp, err := s.doHTTP(req.Callback, http.MethodPost, base+endpointPath, h, rawBody)
 			if err != nil {
 				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, err.Error())
@@ -792,7 +792,7 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 			if err != nil {
 				return nil, err
 			}
-			h := buildMaaSHeaders(ticket, prep.SessionSeed, true, upProto)
+			h := buildMaaSHeaders(ticket, normalizeAccountSessionUUID(prep.Cred.accountKey(), prep.SessionSeed), true, upProto)
 			cand, err := s.openUpstreamStream(req.Callback, base+endpointPath, h, rawBody)
 			if err != nil {
 				s.recordEvent(prep.Cred, prep.DisplayModel, candidate, false, err.Error())

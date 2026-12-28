@@ -637,3 +637,69 @@ func TestP2PATLoginIdentitiesSwitchPingAndCooldownClear(t *testing.T) {
 		t.Fatalf("cooldown clear failed: status=%d remaining=%d err=%v", clResp.StatusCode, len(svc.listActiveCooldowns()), err)
 	}
 }
+
+func TestDesktopPlatformSpoofingAndAccountScopedUUIDv4(t *testing.T) {
+	if p, a := desktopPlatformNameFor("linux"), desktopArchNameFor("linux", "amd64"); p != "win32" || a != "x64" {
+		t.Fatalf("linux/amd64 must spoof win32/x64, got %s/%s", p, a)
+	}
+	if p, a := desktopPlatformNameFor("linux"), desktopArchNameFor("linux", "arm64"); p != "win32" || a != "x64" {
+		t.Fatalf("linux/arm64 must spoof win32/x64, got %s/%s", p, a)
+	}
+	if p, a := desktopPlatformNameFor("android"), desktopArchNameFor("android", "arm64"); p != "win32" || a != "x64" {
+		t.Fatalf("android/arm64 must spoof win32/x64, got %s/%s", p, a)
+	}
+	if p, a := desktopPlatformNameFor("darwin"), desktopArchNameFor("darwin", "arm64"); p != "darwin" || a != "arm64" {
+		t.Fatalf("darwin/arm64 must stay darwin/arm64, got %s/%s", p, a)
+	}
+
+	uDesk := normalizeDesktopSessionUUID("prompt-hash-abc")
+	partsDesk := strings.Split(uDesk, "-")
+	if len(partsDesk) != 5 || !strings.HasPrefix(partsDesk[2], "4") {
+		t.Fatalf("expected UUID v4 nibble '4', got %q", uDesk)
+	}
+
+	rawSharedUUID := "11111111-2222-4333-8444-555555555555"
+	a1 := normalizeAccountSessionUUID("qwenwork-intl-a", rawSharedUUID)
+	a2 := normalizeAccountSessionUUID("qwenwork-intl-a", rawSharedUUID)
+	b1 := normalizeAccountSessionUUID("qwenwork-intl-b", rawSharedUUID)
+	if a1 != a2 {
+		t.Fatalf("same account + seed must be deterministic: %s vs %s", a1, a2)
+	}
+	if a1 == b1 || a1 == rawSharedUUID {
+		t.Fatalf("different accounts must never share session_id: a=%s b=%s raw=%s", a1, b1, rawSharedUUID)
+	}
+	if parts := strings.Split(a1, "-"); len(parts) != 5 || !strings.HasPrefix(parts[2], "4") {
+		t.Fatalf("expected account-scoped UUID v4 nibble '4', got %q", a1)
+	}
+}
+
+func TestPrepareNativeStripsClientTrackingFields(t *testing.T) {
+	model := ModelMeta{ID: "qwen3.8-flash", Format: "anthropic/messages"}
+	raw := map[string]any{
+		"model":                "qwen3.8-flash",
+		"user":                 "client_user_123",
+		"prompt_cache_key":     "cache_key_abc",
+		"session_id":           "sess_leak_1",
+		"conversation_id":      "conv_leak_2",
+		"previous_response_id": "resp_leak_3",
+		"metadata":             map[string]any{"user_id": "u_track", "session_id": "s_track"},
+		"messages":             []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	out := prepareNativeUpstreamBody(raw, model, "qwen3.8-flash", protoAnthropic, "", true)
+	for _, forbidden := range []string{"user", "prompt_cache_key", "session_id", "conversation_id", "previous_response_id", "metadata"} {
+		if _, exists := out[forbidden]; exists {
+			t.Fatalf("tracking field %q must be stripped: %+v", forbidden, out)
+		}
+	}
+
+	raw2 := map[string]any{
+		"model":    "qwen3.8-flash",
+		"metadata": map[string]any{"user_id": "u_track", "custom_tag": "keep_me"},
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	out2 := prepareNativeUpstreamBody(raw2, model, "qwen3.8-flash", protoAnthropic, "", true)
+	meta2, _ := out2["metadata"].(map[string]any)
+	if meta2 == nil || meta2["custom_tag"] != "keep_me" || meta2["user_id"] != nil {
+		t.Fatalf("metadata partial strip failed: %+v", out2)
+	}
+}

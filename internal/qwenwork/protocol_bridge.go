@@ -151,6 +151,30 @@ func applyResponsesReasoningEffort(body map[string]any, effort string) {
 
 // prepareNativeUpstreamBody preserves native features (cache_control, thinking, input items)
 // when client protocol matches the model's native upstream protocol.
+// stripClientTrackingFields removes third-party client session/user tracking fields
+// on same-protocol passthrough so multi-account pools are not correlated upstream.
+func stripClientTrackingFields(body map[string]any) {
+	if body == nil {
+		return
+	}
+	for _, key := range []string{
+		"user",
+		"prompt_cache_key",
+		"session_id",
+		"conversation_id",
+		"previous_response_id",
+	} {
+		delete(body, key)
+	}
+	if meta, ok := body["metadata"].(map[string]any); ok && meta != nil {
+		delete(meta, "user_id")
+		delete(meta, "session_id")
+		if len(meta) == 0 {
+			delete(body, "metadata")
+		}
+	}
+}
+
 func prepareNativeUpstreamBody(raw map[string]any, model ModelMeta, upstreamModel string, proto wireProtocol, effort string, stream bool) map[string]any {
 	body := deepCopyValue(raw).(map[string]any)
 	protected := map[string]bool{
@@ -166,6 +190,7 @@ func prepareNativeUpstreamBody(raw map[string]any, model ModelMeta, upstreamMode
 			}
 		}
 	}
+	stripClientTrackingFields(body)
 	body["model"] = upstreamModel
 	body["stream"] = stream
 

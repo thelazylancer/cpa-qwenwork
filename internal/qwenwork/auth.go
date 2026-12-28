@@ -121,25 +121,37 @@ func generatePKCE() (verifier, challenge string) {
 	return verifier, challenge
 }
 
-func desktopHeaders(token string) http.Header {
-	arch := runtime.GOARCH
-	switch arch {
-	case "amd64":
-		arch = "x64"
-	case "386":
-		arch = "ia32"
-	case "arm64":
-		arch = "arm64"
-	}
-	platform := runtime.GOOS
-	switch platform {
-	case "windows":
-		platform = "win32"
+func desktopPlatformNameFor(goos string) string {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
 	case "darwin":
-		platform = "darwin"
-	case "linux", "android":
-		platform = "linux"
+		return "darwin"
+	case "windows", "linux", "android":
+		return "win32"
+	default:
+		return "win32"
 	}
+}
+
+func desktopArchNameFor(goos, goarch string) string {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "linux", "android":
+		return "x64"
+	}
+	switch strings.ToLower(strings.TrimSpace(goarch)) {
+	case "amd64":
+		return "x64"
+	case "386":
+		return "ia32"
+	case "arm64":
+		return "arm64"
+	default:
+		return "x64"
+	}
+}
+
+func desktopHeaders(token string) http.Header {
+	platform := desktopPlatformNameFor(runtime.GOOS)
+	arch := desktopArchNameFor(runtime.GOOS, runtime.GOARCH)
 	h := make(http.Header)
 	h.Set("Accept", "application/json")
 	h.Set("Content-Type", "application/json")

@@ -50,7 +50,7 @@ func normalizeMaasBaseURL(raw string) string {
 }
 
 // normalizeDesktopSessionUUID maps an arbitrary conversation hint into a stable
-// RFC-4122 v5 UUID so multi-turn conversations reuse the same MaaS session and prompt cache.
+// RFC-4122 v4-shaped UUID matching the official desktop client crypto.randomUUID().
 func normalizeDesktopSessionUUID(seed string) string {
 	trimmed := strings.TrimSpace(seed)
 	if trimmed == "" {
@@ -60,7 +60,25 @@ func normalizeDesktopSessionUUID(seed string) string {
 		return strings.ToLower(trimmed)
 	}
 	sum := sha256.Sum256([]byte("cpa-qwenwork:" + trimmed))
-	sum[6] = (sum[6] & 0x0f) | 0x50
+	sum[6] = (sum[6] & 0x0f) | 0x40
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(sum[:16])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
+}
+
+// normalizeAccountSessionUUID folds accountID into the session seed so distinct
+// accounts never emit the same session_id on failover or shared prompts.
+func normalizeAccountSessionUUID(accountID, seed string) string {
+	trimmedSeed := strings.TrimSpace(seed)
+	if trimmedSeed == "" {
+		return ""
+	}
+	trimmedAcc := strings.TrimSpace(accountID)
+	if trimmedAcc == "" {
+		return normalizeDesktopSessionUUID(trimmedSeed)
+	}
+	sum := sha256.Sum256([]byte("cpa-qwenwork:" + trimmedAcc + ":" + trimmedSeed))
+	sum[6] = (sum[6] & 0x0f) | 0x40
 	sum[8] = (sum[8] & 0x3f) | 0x80
 	h := hex.EncodeToString(sum[:16])
 	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
@@ -72,7 +90,7 @@ func deterministicSessionUUID(seed string) string {
 }
 
 func sessionScopeKey(cred ResolvedCredential, sessionSeed string) string {
-	uuid := normalizeDesktopSessionUUID(sessionSeed)
+	uuid := normalizeAccountSessionUUID(cred.accountKey(), sessionSeed)
 	if uuid == "" {
 		uuid = "default"
 	}
@@ -100,7 +118,7 @@ func (s *Service) isTicketUsable(t *sessionTicket, now time.Time) bool {
 }
 
 func (s *Service) ensureSession(callbackID string, cred ResolvedCredential, sessionSeed, rejectedCredentialID string) (*sessionTicket, error) {
-	uuid := normalizeDesktopSessionUUID(sessionSeed)
+	uuid := normalizeAccountSessionUUID(cred.accountKey(), sessionSeed)
 	scope := sessionScopeKey(cred, sessionSeed)
 
 	for {
