@@ -196,6 +196,11 @@ func prepareNativeUpstreamBody(raw map[string]any, model ModelMeta, upstreamMode
 
 	switch proto {
 	case protoOpenAIChat:
+		if maxOut := modelOutputTokenLimit(model); maxOut > 0 {
+			if reqMax := positiveInt64(body["max_tokens"]); reqMax > maxOut {
+				body["max_tokens"] = maxOut
+			}
+		}
 		if stream {
 			if opts, ok := body["stream_options"].(map[string]any); ok && opts != nil {
 				if _, has := opts["include_usage"]; !has {
@@ -228,6 +233,40 @@ func prepareNativeUpstreamBody(raw map[string]any, model ModelMeta, upstreamMode
 	}
 	sanitizeToolSchemas(body, upstreamModel)
 	return body
+}
+
+func positiveInt64(v any) int64 {
+	switch n := v.(type) {
+	case int:
+		if n > 0 {
+			return int64(n)
+		}
+	case int64:
+		if n > 0 {
+			return n
+		}
+	case float64:
+		if n > 0 && n < 1e15 {
+			return int64(n)
+		}
+	case json.Number:
+		if p, err := n.Int64(); err == nil && p > 0 {
+			return p
+		}
+	}
+	return 0
+}
+
+func modelOutputTokenLimit(model ModelMeta) int64 {
+	if model.ModelParams != nil {
+		if v := positiveInt64(model.ModelParams["max_output_tokens"]); v > 0 {
+			return v
+		}
+	}
+	if model.MaxOutputTokens > 0 {
+		return model.MaxOutputTokens
+	}
+	return 0
 }
 
 // normalizeOpenAIChatToolImages surfaces any image_url parts embedded inside role="tool"

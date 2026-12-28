@@ -51,8 +51,10 @@ type Service struct {
 	diskLoaded  bool
 	RPC         RPC
 	policy      HostPolicy
-	Now         func() time.Time
-	hostAuthDir string
+	Now                 func() time.Time
+	randFloat           func() float64
+	walletRefreshJitter func() time.Duration
+	hostAuthDir         string
 	stopping    bool
 
 	streams        map[string]bool

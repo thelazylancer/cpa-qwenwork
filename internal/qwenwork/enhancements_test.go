@@ -388,9 +388,13 @@ func TestStreamPreCommitBufferingFallbackOnSSEError(t *testing.T) {
 	if strings.Contains(joined, "rate limit") || !strings.Contains(joined, `"content":"hello"`) {
 		t.Fatalf("expected clean fallback output without error leak, got %s", joined)
 	}
-	// Primary model should now be in cooldown so next request skips it directly
+	// Tolerance=1: first transient 429 records streak without parking; second 429 cools down
+	if cooling, _, _ := svc.isModelCooling("qwenwork-intl-u1", "deepseek-flash"); cooling {
+		t.Fatalf("first transient 429 should be tolerated without cooling")
+	}
+	svc.recordModelRateLimit("qwenwork-intl-u1", "deepseek-flash", 0)
 	if cooling, _, _ := svc.isModelCooling("qwenwork-intl-u1", "deepseek-flash"); !cooling {
-		t.Fatalf("expected primary model to be cooled after inline 429 SSE error")
+		t.Fatalf("expected primary model to be cooled after second 429")
 	}
 }
 
@@ -624,7 +628,8 @@ func TestP2PATLoginIdentitiesSwitchPingAndCooldownClear(t *testing.T) {
 		t.Fatalf("switch identity failed: status=%d body=%s err=%v", swResp.StatusCode, string(swResp.Body), err)
 	}
 
-	// 5. Cooldown listing and clear
+	// 5. Cooldown listing and clear (tolerance=1: 2nd 429 enters active cooldown)
+	svc.recordModelRateLimit("qwenwork-intl-u1", "deepseek-flash", 120)
 	svc.recordModelRateLimit("qwenwork-intl-u1", "deepseek-flash", 120)
 	if len(svc.listActiveCooldowns()) != 1 {
 		t.Fatalf("expected 1 active cooldown")

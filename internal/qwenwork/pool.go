@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 )
@@ -51,10 +53,18 @@ type PoolAccountView struct {
 	HasDaily       bool           `json:"has_daily"`
 	DailyBalance   float64        `json:"daily_balance"`
 	DailyResetAt   string         `json:"daily_reset_at,omitempty"`
-	MonthlyBalance float64        `json:"monthly_balance"`
-	LongtermBal    float64        `json:"longterm_balance"`
-	RemainingTotal float64        `json:"remaining_total"`
-	WalletAgeSec   int64          `json:"wallet_age_sec"`
+	MonthlyBalance    float64        `json:"monthly_balance"`
+	LongtermBal       float64        `json:"longterm_balance"`
+	RemainingTotal    float64        `json:"remaining_total"`
+	EnterpriseTotal   float64        `json:"enterprise_total,omitempty"`
+	EnterpriseUsed    float64        `json:"enterprise_used,omitempty"`
+	EnterprisePct     float64        `json:"enterprise_pct,omitempty"`
+	EnterpriseResetAt string         `json:"enterprise_reset_at,omitempty"`
+	OrgRemaining      *float64       `json:"org_remaining,omitempty"`
+	OrgStatus         string         `json:"org_status,omitempty"`
+	AddOnRemaining    *float64       `json:"addon_remaining,omitempty"`
+	SharedRemaining   *float64       `json:"shared_remaining,omitempty"`
+	WalletAgeSec      int64          `json:"wallet_age_sec"`
 	Requests       int64          `json:"requests"`
 	Successes      int64          `json:"successes"`
 	Failures       int64          `json:"failures"`
@@ -185,6 +195,16 @@ func (s *Service) buildPoolAccounts() ([]PoolAccountView, error) {
 			v.MonthlyBalance = round2(w.MonthlyBalance)
 			v.LongtermBal = round2(w.LongtermBal)
 			v.RemainingTotal = round2(w.RemainingTotal)
+			v.EnterpriseTotal = round2(w.EnterpriseTotal)
+			v.EnterpriseUsed = round2(w.EnterpriseUsed)
+			v.EnterprisePct = round2(w.EnterprisePct)
+			if !w.EnterpriseResetAt.IsZero() {
+				v.EnterpriseResetAt = w.EnterpriseResetAt.In(cstZone).Format("2006-01-02 15:04 MST")
+			}
+			v.OrgRemaining = w.OrgRemaining
+			v.OrgStatus = w.OrgStatus
+			v.AddOnRemaining = w.AddOnRemaining
+			v.SharedRemaining = w.SharedRemaining
 			if !w.FetchedAt.IsZero() {
 				v.WalletAgeSec = int64(now.Sub(w.FetchedAt).Seconds())
 			}
@@ -216,53 +236,89 @@ func (s *Service) buildPoolAccounts() ([]PoolAccountView, error) {
 	return views, nil
 }
 
-// refreshAllPoolWallets queries account-context + wallets for every QwenWork account concurrently.
+// refreshAllPoolWallets queries account-context + wallets for enabled QwenWork
+// accounts using a bounded 2-worker pool with inter-account jitter.
 func (s *Service) refreshAllPoolWallets(callbackID string) (refreshed int, failed int, errs []string) {
 	entries, err := s.hostListQwenWorkAuths()
 	if err != nil {
 		return 0, 1, []string{err.Error()}
 	}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
-
+	jobs := make([]hostAuthListEntry, 0, len(entries))
 	for _, e := range entries {
-		if e.AuthIndex == "" {
+		if e.AuthIndex == "" || e.Disabled {
 			continue
 		}
-		entry := e
+		jobs = append(jobs, e)
+	}
+	if len(jobs) == 0 {
+		return 0, 0, nil
+	}
+	ch := make(chan hostAuthListEntry, len(jobs))
+	for _, e := range jobs {
+		ch <- e
+	}
+	close(ch)
+
+	jitterFn := s.walletRefreshJitter
+	if jitterFn == nil {
+		jitterFn = func() time.Duration {
+			return time.Duration(300+rand.IntN(901)) * time.Millisecond
+		}
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	workers := 2
+	if len(jobs) < workers {
+		workers = len(jobs)
+	}
+	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			rec, gErr := s.hostGetAuth(entry.AuthIndex)
-			if gErr != nil || len(rec.JSON) == 0 {
+			defer func() {
+				if r := recover(); r != nil {
+					mu.Lock()
+					failed++
+					errs = append(errs, fmt.Sprintf("wallet refresh worker panic: %v", r))
+					mu.Unlock()
+				}
+			}()
+			first := true
+			for entry := range ch {
+				if !first {
+					if d := jitterFn(); d > 0 {
+						time.Sleep(d)
+					}
+				}
+				first = false
+				rec, gErr := s.hostGetAuth(entry.AuthIndex)
+				if gErr != nil || len(rec.JSON) == 0 {
+					mu.Lock()
+					failed++
+					errs = append(errs, fmt.Sprintf("%s: read failed", firstNonEmpty(entry.Label, entry.Name)))
+					mu.Unlock()
+					continue
+				}
+				cred, rErr := s.resolveCredential(rec.JSON, firstNonEmpty(entry.Provider, entry.Type))
+				if rErr != nil {
+					mu.Lock()
+					failed++
+					errs = append(errs, fmt.Sprintf("%s: %v", firstNonEmpty(entry.Label, entry.Name), rErr))
+					mu.Unlock()
+					continue
+				}
+				if _, wErr := s.fetchWalletSnapshot(callbackID, cred, true); wErr != nil {
+					mu.Lock()
+					failed++
+					errs = append(errs, fmt.Sprintf("%s: %v", cred.Label, wErr))
+					mu.Unlock()
+					continue
+				}
 				mu.Lock()
-				failed++
-				errs = append(errs, fmt.Sprintf("%s: read failed", firstNonEmpty(entry.Label, entry.Name)))
+				refreshed++
 				mu.Unlock()
-				return
 			}
-			cred, rErr := s.resolveCredential(rec.JSON, firstNonEmpty(entry.Provider, entry.Type))
-			if rErr != nil {
-				mu.Lock()
-				failed++
-				errs = append(errs, fmt.Sprintf("%s: %v", firstNonEmpty(entry.Label, entry.Name), rErr))
-				mu.Unlock()
-				return
-			}
-			if _, wErr := s.fetchWalletSnapshot(callbackID, cred, true); wErr != nil {
-				mu.Lock()
-				failed++
-				errs = append(errs, fmt.Sprintf("%s: %v", cred.Label, wErr))
-				mu.Unlock()
-				return
-			}
-			mu.Lock()
-			refreshed++
-			mu.Unlock()
 		}()
 	}
 	wg.Wait()

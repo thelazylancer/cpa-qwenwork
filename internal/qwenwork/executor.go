@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -327,6 +329,9 @@ func (s *Service) recordUpstreamOutcome(cred ResolvedCredential, model string, s
 	acctKey := cred.accountKey()
 	if isQuotaExhausted(status, body) {
 		s.invalidateWalletCache(acctKey)
+		// 402 / quota exhausted is deterministic, not a transient 429 burst.
+		s.recordModelRateLimitImmediate(acctKey, model, parseRetryAfterSeconds(headers))
+		return
 	}
 	if isQuotaOrRateLimit(status, body) {
 		s.recordModelRateLimit(acctKey, model, parseRetryAfterSeconds(headers))
@@ -341,12 +346,23 @@ func parseRetryAfterSeconds(headers http.Header) int {
 	if headers == nil {
 		return 0
 	}
+	if rawMs := strings.TrimSpace(headers.Get("guard-retry-after-ms")); rawMs != "" {
+		if ms, err := strconv.ParseInt(rawMs, 10, 64); err == nil && ms > 0 {
+			return int((ms + 999) / 1000)
+		}
+	}
 	raw := strings.TrimSpace(headers.Get("Retry-After"))
 	if raw == "" {
 		return 0
 	}
 	if sec, err := strconv.Atoi(raw); err == nil && sec > 0 {
 		return sec
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		d := time.Until(when)
+		if d > 0 {
+			return int(math.Ceil(d.Seconds()))
+		}
 	}
 	return 0
 }
@@ -487,7 +503,7 @@ func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, e
 				return pluginapi.ExecutorResponse{}, abiErr
 			}
 
-			s.clearModelCooldown(acctKey, candidate)
+			s.recordModelSuccess(acctKey, candidate)
 			s.recordEvent(prep.Cred, prep.DisplayModel, candidate, true, "ok")
 			return pluginapi.ExecutorResponse{
 				Payload: outPayload,
@@ -917,9 +933,20 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 
 	go func() {
 		defer s.wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				panicErr := fault("upstream_error", fmt.Sprintf("cpa-qwenwork: stream panic: %v", r), http.StatusInternalServerError)
+				s.recordEvent(prep.Cred, prep.DisplayModel, selectedModel, false, panicErr.Error())
+				_, _ = s.RPC(pluginabi.MethodHostStreamClose, map[string]any{
+					"stream_id":    streamID,
+					"error":        panicErr.Error(),
+					"error_detail": asABIError(panicErr),
+				})
+			}
+		}()
 		streamErr := s.pumpSSEBuffered(up.ID, streamID, activeDec, activePipe, bufferedFrames, upstreamDone)
 		if streamErr == nil {
-			s.clearModelCooldown(acctKey, selectedModel)
+			s.recordModelSuccess(acctKey, selectedModel)
 			s.recordEvent(prep.Cred, prep.DisplayModel, selectedModel, true, "ok")
 		} else {
 			s.recordEvent(prep.Cred, prep.DisplayModel, selectedModel, false, streamErr.Error())

@@ -459,7 +459,9 @@ func (s *Service) fetchAccountContext(callbackID, origin, token string) parsedAc
 				} `json:"organization"`
 			} `json:"user"`
 			Plan struct {
-				Name string `json:"name"`
+				PID               string `json:"pid"`
+				Name              string `json:"name"`
+				IsPersonalVersion *bool  `json:"is_personal_version"`
 			} `json:"plan"`
 		} `json:"data"`
 	}
@@ -469,7 +471,9 @@ func (s *Service) fetchAccountContext(callbackID, origin, token string) parsedAc
 	out.UserID = strings.TrimSpace(raw.Data.User.ID)
 	out.Name = firstNonEmpty(raw.Data.User.Name, raw.Data.User.Username)
 	out.Email = strings.TrimSpace(raw.Data.User.Email)
-	out.IsBiz = raw.Data.User.IsBiz
+	out.IsBiz = raw.Data.User.IsBiz ||
+		(raw.Data.Plan.IsPersonalVersion != nil && !*raw.Data.Plan.IsPersonalVersion) ||
+		strings.EqualFold(strings.TrimSpace(raw.Data.Plan.PID), "qwen-office-enterprise")
 	out.PlanName = strings.TrimSpace(raw.Data.Plan.Name)
 	if raw.Data.User.Organization != nil {
 		out.OrgID = strings.TrimSpace(raw.Data.User.Organization.ID)

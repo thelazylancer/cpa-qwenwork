@@ -12,43 +12,63 @@ import (
 )
 
 const (
-	walletsPath     = "/api/v1/adapter/user/wallets"
-	walletCacheTTL  = 60 * time.Second
-	defaultDailyCap = 200.0
-	defaultLongCap  = 500.0
+	walletsPath         = "/api/v1/adapter/user/wallets"
+	enterpriseUsagePath = "/api/v2/quota/usage"
+	enterpriseQuotaPath = "/api/v1/adapter/biz/settings/enterprise/quota"
+	walletCacheTTL      = 60 * time.Second
+	defaultDailyCap     = 200.0
+	defaultLongCap      = 500.0
 )
 
 var cstZone = time.FixedZone("CST", 8*3600)
 
+func sanitizeFinite(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > 1e100 {
+		return 0
+	}
+	return v
+}
+
 // WalletSnapshot tracks an account's latest read-only credit breakdown for quota display
 // and Daily Credit Protection decisions.
 type WalletSnapshot struct {
-	AccountKey     string    `json:"account_key"`
-	Label          string    `json:"label"`
-	Provider       string    `json:"provider"`
-	PlanName       string    `json:"plan_name"`
-	IsBiz          bool      `json:"is_biz"`
-	RemainingTotal float64   `json:"remaining_total"`
-	HasDaily       bool      `json:"has_daily"`
-	DailyBalance   float64   `json:"daily_balance"`
-	DailyResetAt   time.Time `json:"daily_reset_at,omitempty"`
-	MonthlyBalance float64   `json:"monthly_balance"`
-	MonthlyResetAt time.Time `json:"monthly_reset_at,omitempty"`
-	LongtermBal    float64   `json:"longterm_balance"`
-	LongtermExpAt  time.Time `json:"longterm_expires_at,omitempty"`
-	Exceeded       bool      `json:"exceeded"`
-	FetchedAt      time.Time `json:"fetched_at"`
+	AccountKey        string    `json:"account_key"`
+	Label             string    `json:"label"`
+	Provider          string    `json:"provider"`
+	PlanName          string    `json:"plan_name"`
+	IsBiz             bool      `json:"is_biz"`
+	RemainingTotal    float64   `json:"remaining_total"`
+	HasDaily          bool      `json:"has_daily"`
+	DailyBalance      float64   `json:"daily_balance"`
+	DailyResetAt      time.Time `json:"daily_reset_at,omitempty"`
+	MonthlyBalance    float64   `json:"monthly_balance"`
+	MonthlyResetAt    time.Time `json:"monthly_reset_at,omitempty"`
+	LongtermBal       float64   `json:"longterm_balance"`
+	LongtermExpAt     time.Time `json:"longterm_expires_at,omitempty"`
+	EnterpriseTotal   float64   `json:"enterprise_total,omitempty"`
+	EnterpriseUsed    float64   `json:"enterprise_used,omitempty"`
+	EnterprisePct     float64   `json:"enterprise_pct,omitempty"`
+	EnterpriseResetAt time.Time `json:"enterprise_reset_at,omitempty"`
+	OrgRemaining      *float64  `json:"org_remaining,omitempty"`
+	OrgStatus         string    `json:"org_status,omitempty"`
+	AddOnRemaining    *float64  `json:"addon_remaining,omitempty"`
+	SharedRemaining   *float64  `json:"shared_remaining,omitempty"`
+	Exceeded          bool      `json:"exceeded"`
+	FetchedAt         time.Time `json:"fetched_at"`
 }
 
 type accountContextQuotaResp struct {
 	Data struct {
 		User struct {
-			IsBiz bool `json:"is_biz"`
+			ID    string `json:"id"`
+			IsBiz bool   `json:"is_biz"`
 		} `json:"user"`
 		Plan struct {
-			Name            string  `json:"name"`
-			NextRefreshDate *string `json:"next_refresh_date"`
-			NextDueDate     *string `json:"next_due_date"`
+			PID               string  `json:"pid"`
+			Name              string  `json:"name"`
+			IsPersonalVersion *bool   `json:"is_personal_version"`
+			NextRefreshDate   *string `json:"next_refresh_date"`
+			NextDueDate       *string `json:"next_due_date"`
 		} `json:"plan"`
 		Quota struct {
 			Remaining *float64 `json:"remaining"`
@@ -56,6 +76,41 @@ type accountContextQuotaResp struct {
 			Used      *float64 `json:"used"`
 			Exceeded  bool     `json:"exceeded"`
 		} `json:"quota"`
+	} `json:"data"`
+}
+
+type enterpriseQuotaDetail struct {
+	Total      *float64 `json:"total"`
+	Used       *float64 `json:"used"`
+	Remaining  *float64 `json:"remaining"`
+	Percentage *float64 `json:"percentage"`
+	Available  *bool    `json:"available"`
+}
+
+type enterpriseUsageResp struct {
+	Data struct {
+		UserID             string                 `json:"user_id"`
+		UserIDCamel        string                 `json:"userId"`
+		UserQuota          *enterpriseQuotaDetail `json:"user_quota"`
+		UserQuotaCamel     *enterpriseQuotaDetail `json:"userQuota"`
+		Org                *enterpriseQuotaDetail `json:"org"`
+		AddOnQuota         *enterpriseQuotaDetail `json:"add_on_quota"`
+		AddOnQuotaCamel    *enterpriseQuotaDetail `json:"addOnQuota"`
+		OrgResourcePkg     *enterpriseQuotaDetail `json:"org_resource_package"`
+		OrgResourcePkgCml  *enterpriseQuotaDetail `json:"orgResourcePackage"`
+		SharedQuota        *enterpriseQuotaDetail `json:"shared_quota"`
+		SharedQuotaCamel   *enterpriseQuotaDetail `json:"sharedQuota"`
+		IsQuotaExceeded    *bool                  `json:"is_quota_exceeded"`
+		IsQuotaExceededCml *bool                  `json:"isQuotaExceeded"`
+	} `json:"data"`
+}
+
+type enterpriseSettingsQuotaResp struct {
+	Data struct {
+		UserID           string `json:"user_id"`
+		UserIDCamel      string `json:"userId"`
+		NextUsedResetAt  string `json:"next_used_reset_at"`
+		NextUsedResetCml string `json:"nextUsedResetAt"`
 	} `json:"data"`
 }
 
@@ -108,17 +163,110 @@ func (s *Service) fetchWalletSnapshot(callbackID string, cred ResolvedCredential
 		return WalletSnapshot{}, fault("upstream_error", "cpa-qwenwork: malformed account-context JSON", http.StatusBadGateway)
 	}
 
+	isEnterprise := ctxData.Data.User.IsBiz ||
+		cred.IsBiz ||
+		(ctxData.Data.Plan.IsPersonalVersion != nil && !*ctxData.Data.Plan.IsPersonalVersion) ||
+		strings.EqualFold(strings.TrimSpace(ctxData.Data.Plan.PID), "qwen-office-enterprise")
 	snap := WalletSnapshot{
 		AccountKey: acctKey,
 		Label:      cred.Label,
 		Provider:   cred.Provider,
 		PlanName:   firstNonEmpty(ctxData.Data.Plan.Name, cred.PlanName, "Free"),
-		IsBiz:      ctxData.Data.User.IsBiz || cred.IsBiz,
+		IsBiz:      isEnterprise,
 		Exceeded:   ctxData.Data.Quota.Exceeded,
 		FetchedAt:  now,
 	}
 	if ctxData.Data.Quota.Remaining != nil {
-		snap.RemainingTotal = *ctxData.Data.Quota.Remaining
+		snap.RemainingTotal = sanitizeFinite(*ctxData.Data.Quota.Remaining)
+	}
+	expectedUID := firstNonEmpty(strings.TrimSpace(ctxData.Data.User.ID), strings.TrimSpace(cred.UID))
+
+	// Enterprise accounts report authoritative quotas via /api/v2/quota/usage.
+	if snap.IsBiz {
+		if uResp, uErr := s.doHTTP(callbackID, http.MethodGet, cred.Origin+enterpriseUsagePath, desktopHeaders(cred.Token), nil); uErr == nil && uResp.StatusCode == http.StatusOK {
+			var eu enterpriseUsageResp
+			if json.Unmarshal(uResp.Body, &eu) == nil {
+				gotUID := firstNonEmpty(strings.TrimSpace(eu.Data.UserID), strings.TrimSpace(eu.Data.UserIDCamel))
+				if expectedUID == "" || gotUID == "" || gotUID == expectedUID {
+					uq := eu.Data.UserQuota
+					if uq == nil {
+						uq = eu.Data.UserQuotaCamel
+					}
+					if uq != nil {
+						if uq.Total != nil {
+							snap.EnterpriseTotal = sanitizeFinite(*uq.Total)
+						}
+						if uq.Used != nil {
+							snap.EnterpriseUsed = sanitizeFinite(*uq.Used)
+						}
+						if uq.Remaining != nil {
+							snap.RemainingTotal = sanitizeFinite(*uq.Remaining)
+						}
+						if uq.Percentage != nil {
+							pct := sanitizeFinite(*uq.Percentage)
+							if pct > 0 && pct <= 1 {
+								pct *= 100
+							}
+							snap.EnterprisePct = pct
+						}
+					}
+					if eu.Data.Org != nil && eu.Data.Org.Remaining != nil {
+						v := sanitizeFinite(*eu.Data.Org.Remaining)
+						snap.OrgRemaining = &v
+						switch {
+						case v <= 0:
+							snap.OrgStatus = "exhausted"
+						case eu.Data.Org.Total != nil && *eu.Data.Org.Total > 0 && v / *eu.Data.Org.Total <= 0.1:
+							snap.OrgStatus = "limited"
+						default:
+							snap.OrgStatus = "normal"
+						}
+					} else {
+						snap.OrgStatus = "unknown"
+					}
+					addOn := eu.Data.AddOnQuota
+					if addOn == nil {
+						addOn = eu.Data.AddOnQuotaCamel
+					}
+					if addOn != nil && addOn.Remaining != nil {
+						v := sanitizeFinite(*addOn.Remaining)
+						snap.AddOnRemaining = &v
+					}
+					shared := eu.Data.OrgResourcePkg
+					if shared == nil {
+						shared = eu.Data.OrgResourcePkgCml
+					}
+					if shared == nil {
+						shared = eu.Data.SharedQuota
+					}
+					if shared == nil {
+						shared = eu.Data.SharedQuotaCamel
+					}
+					if shared != nil && (shared.Available == nil || *shared.Available) && shared.Remaining != nil {
+						v := sanitizeFinite(*shared.Remaining)
+						snap.SharedRemaining = &v
+					}
+					if eu.Data.IsQuotaExceeded != nil {
+						snap.Exceeded = *eu.Data.IsQuotaExceeded
+					} else if eu.Data.IsQuotaExceededCml != nil {
+						snap.Exceeded = *eu.Data.IsQuotaExceededCml
+					}
+				}
+			}
+		}
+		if sResp, sErr := s.doHTTP(callbackID, http.MethodGet, cred.Origin+enterpriseQuotaPath, desktopHeaders(cred.Token), nil); sErr == nil && sResp.StatusCode == http.StatusOK {
+			var es enterpriseSettingsQuotaResp
+			if json.Unmarshal(sResp.Body, &es) == nil {
+				gotUID := firstNonEmpty(strings.TrimSpace(es.Data.UserID), strings.TrimSpace(es.Data.UserIDCamel))
+				if expectedUID == "" || gotUID == "" || gotUID == expectedUID {
+					if rawReset := firstNonEmpty(es.Data.NextUsedResetAt, es.Data.NextUsedResetCml); rawReset != "" {
+						if t := parseFlexibleTime(rawReset); !t.IsZero() {
+							snap.EnterpriseResetAt = t
+						}
+					}
+				}
+			}
+		}
 	}
 
 	// Personal accounts expose granular daily / monthly / long-term wallets.
@@ -234,6 +382,28 @@ func (s *Service) fetchQuota(req pluginapi.QuotaFetchRequest, callbackID string)
 			Description:       fmt.Sprintf("Long-term %.2f", snap.LongtermBal),
 		})
 	}
+	if snap.IsBiz && (snap.EnterpriseTotal > 0 || snap.OrgRemaining != nil) {
+		frac := 1.0
+		if snap.Exceeded || snap.RemainingTotal <= 0 {
+			frac = 0.0
+		} else if snap.EnterpriseTotal > 0 {
+			frac = math.Min(1.0, math.Max(0.0, snap.RemainingTotal/snap.EnterpriseTotal))
+		}
+		resetStr := ""
+		if !snap.EnterpriseResetAt.IsZero() {
+			resetStr = snap.EnterpriseResetAt.In(cstZone).Format(time.RFC3339)
+		}
+		desc := fmt.Sprintf("Remaining %.2f", snap.RemainingTotal)
+		if snap.EnterpriseTotal > 0 {
+			desc = fmt.Sprintf("Enterprise %.2f / %.2f", snap.RemainingTotal, snap.EnterpriseTotal)
+		}
+		buckets = append(buckets, pluginapi.QuotaBucket{
+			Window:            "enterprise",
+			RemainingFraction: round4(frac),
+			ResetTime:         resetStr,
+			Description:       desc,
+		})
+	}
 	if len(buckets) == 0 {
 		frac := 1.0
 		if snap.Exceeded || snap.RemainingTotal <= 0 {
@@ -254,6 +424,12 @@ func (s *Service) fetchQuota(req pluginapi.QuotaFetchRequest, callbackID string)
 	}
 	if snap.LongtermBal > 0 {
 		summary = append(summary, pluginapi.QuotaMetric{Key: "longterm", Label: "Long-term Credits", Value: round2(snap.LongtermBal), Format: "number"})
+	}
+	if snap.OrgRemaining != nil {
+		summary = append(summary, pluginapi.QuotaMetric{Key: "org_remaining", Label: "Org Credits", Value: round2(*snap.OrgRemaining), Format: "number"})
+	}
+	if snap.AddOnRemaining != nil {
+		summary = append(summary, pluginapi.QuotaMetric{Key: "addon_remaining", Label: "Add-on Credits", Value: round2(*snap.AddOnRemaining), Format: "number"})
 	}
 
 	return pluginapi.QuotaFetchResponse{

@@ -79,6 +79,10 @@ make test
 make build
 ```
 
+## 运维提示
+
+- **长上下文首字节超时**：`deepseek-flash` 等推理模型在长上下文场景下等待上游响应头常超过 45s；因 CPA 插件 ABI 不暴露响应头超时字段，建议在 CLIProxyAPI 宿主配置中保持响应头/请求超时 **`>= 180s`**。
+
 ## 致谢与免责声明
 
 - 协议与架构参考详见 [NOTICE.md](NOTICE.md)。
