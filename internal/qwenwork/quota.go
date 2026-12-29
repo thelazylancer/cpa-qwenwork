@@ -134,7 +134,14 @@ type walletsAPIResp struct {
 	} `json:"data"`
 }
 
+type walletFlight struct {
+	done chan struct{}
+	snap WalletSnapshot
+	err  error
+}
+
 // fetchWalletSnapshot performs read-only account-context + wallets queries and caches the result.
+// Concurrent requests for the same account coalesce via single-flight; errors are never cached.
 func (s *Service) fetchWalletSnapshot(callbackID string, cred ResolvedCredential, force bool) (WalletSnapshot, error) {
 	acctKey := cred.accountKey()
 	now := s.now()
@@ -146,6 +153,42 @@ func (s *Service) fetchWalletSnapshot(callbackID string, cred ResolvedCredential
 		}
 		s.mu.Unlock()
 	}
+
+	s.mu.Lock()
+	if s.walletFlights == nil {
+		s.walletFlights = map[string]*walletFlight{}
+	}
+	if fl, ok := s.walletFlights[acctKey]; ok {
+		s.mu.Unlock()
+		<-fl.done
+		return fl.snap, fl.err
+	}
+	fl := &walletFlight{done: make(chan struct{})}
+	s.walletFlights[acctKey] = fl
+	s.mu.Unlock()
+
+	defer func() {
+		if r := recover(); r != nil {
+			fl.err = fault("internal_error", "cpa-qwenwork: wallet fetch panicked", http.StatusInternalServerError)
+			s.mu.Lock()
+			delete(s.walletFlights, acctKey)
+			s.mu.Unlock()
+			close(fl.done)
+			panic(r)
+		}
+		s.mu.Lock()
+		delete(s.walletFlights, acctKey)
+		s.mu.Unlock()
+		close(fl.done)
+	}()
+
+	snap, err := s.fetchWalletSnapshotOnce(callbackID, cred, acctKey, now)
+	fl.snap = snap
+	fl.err = err
+	return snap, err
+}
+
+func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCredential, acctKey string, now time.Time) (WalletSnapshot, error) {
 
 	ctxResp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+accountContextPath, desktopHeaders(cred.Token), nil)
 	if err != nil {

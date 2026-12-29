@@ -61,6 +61,7 @@ type Service struct {
 	logins         map[string]*loginSession
 	sessions       map[string]*sessionTicket
 	sessionFlights map[string]*sessionFlight
+	walletFlights  map[string]*walletFlight
 	modelCache     map[string]cachedCatalog
 	knownModels    map[string]ModelMeta
 	spent          map[string]spentRefresh
@@ -86,6 +87,7 @@ func NewService(rpc RPC, version string) *Service {
 		logins:         map[string]*loginSession{},
 		sessions:       map[string]*sessionTicket{},
 		sessionFlights: map[string]*sessionFlight{},
+		walletFlights:  map[string]*walletFlight{},
 		modelCache:     map[string]cachedCatalog{},
 		knownModels:    map[string]ModelMeta{},
 		spent:          map[string]spentRefresh{},

@@ -76,7 +76,7 @@ func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
 	for alias, target := range cfg.ModelAliases {
 		a := strings.TrimSpace(alias)
 		t := strings.TrimSpace(target)
-		if a != "" && t != "" && a != t {
+		if isValidModelToken(a) && isValidModelToken(t) && a != t {
 			cleanAliases[a] = t
 		}
 	}
@@ -86,7 +86,7 @@ func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
 	cleanDis := make([]string, 0, len(cfg.DisabledModels))
 	for _, m := range cfg.DisabledModels {
 		m = strings.TrimSpace(m)
-		if m != "" && !seenDis[m] {
+		if isValidModelToken(m) && !seenDis[m] {
 			seenDis[m] = true
 			cleanDis = append(cleanDis, m)
 		}
@@ -101,7 +101,7 @@ func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
 	cleanFB := make([]string, 0, len(cfg.FallbackModels))
 	for _, m := range cfg.FallbackModels {
 		m = strings.TrimSpace(m)
-		if m != "" && !seenFB[m] {
+		if isValidModelToken(m) && !seenFB[m] {
 			seenFB[m] = true
 			cleanFB = append(cleanFB, m)
 		}
@@ -112,7 +112,7 @@ func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
 	for k, v := range cfg.ModelEfforts {
 		k = strings.TrimSpace(k)
 		v = strings.ToLower(strings.TrimSpace(v))
-		if k != "" && isValidEffort(v) {
+		if isValidModelToken(k) && isValidEffort(v) {
 			cleanEfforts[k] = v
 		}
 	}
@@ -131,6 +131,20 @@ func normalizeRuntimeConfig(cfg RuntimeConfig) RuntimeConfig {
 	}
 	cfg.AccountOverrides = cleanOverrides
 	return cfg
+}
+
+func isValidModelToken(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '.' || r == '_' || r == ':' || r == '@' || r == '/' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func isValidEffort(e string) bool {
