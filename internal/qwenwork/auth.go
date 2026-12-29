@@ -91,12 +91,14 @@ func (c ResolvedCredential) accountKey() string {
 }
 
 type loginSession struct {
-	State     string
-	Site      SiteProfile
-	Verifier  string
-	MachineID string
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	State             string
+	Site              SiteProfile
+	Verifier          string
+	MachineID         string
+	CreatedAt         time.Time
+	ExpiresAt         time.Time
+	Transient5xxCount int
+	RetryAfter        time.Time
 }
 
 type spentRefresh struct {
@@ -149,25 +151,32 @@ func desktopArchNameFor(goos, goarch string) string {
 	}
 }
 
-func desktopHeaders(token string) http.Header {
+func desktopHeadersForSite(site SiteProfile, token string) http.Header {
+	if site.ClientVersion == "" {
+		site = SiteCN
+	}
 	platform := desktopPlatformNameFor(runtime.GOOS)
 	arch := desktopArchNameFor(runtime.GOOS, runtime.GOARCH)
 	h := make(http.Header)
 	h.Set("Accept", "application/json")
 	h.Set("Content-Type", "application/json")
-	h.Set("User-Agent", UserAgentApp)
+	h.Set("User-Agent", firstNonEmpty(site.UserAgentApp, UserAgentApp))
 	h.Set("X-Request-Id", randomUUID())
-	h.Set("X-QwenWork-Version", ClientVersion)
-	h.Set("X-QwenWork-Release-Version", ReleaseVersion)
-	h.Set("X-QwenWork-Build", ClientBuild)
+	h.Set("X-QwenWork-Version", firstNonEmpty(site.ClientVersion, ClientVersion))
+	h.Set("X-QwenWork-Release-Version", firstNonEmpty(site.ReleaseVersion, ReleaseVersion))
+	h.Set("X-QwenWork-Build", firstNonEmpty(site.ClientBuild, ClientBuild))
 	h.Set("X-QwenWork-Channel", "stable")
 	h.Set("X-QwenWork-Platform", platform)
 	h.Set("X-QwenWork-Arch", arch)
-	h.Set("X-QwenWork-App-Mode", "general")
+	h.Set("X-QwenWork-App-Mode", "standard")
 	if strings.TrimSpace(token) != "" {
 		h.Set("Authorization", "Bearer "+strings.TrimSpace(token))
 	}
 	return h
+}
+
+func desktopHeaders(token string) http.Header {
+	return desktopHeadersForSite(SiteCN, token)
 }
 
 func resolveSiteFromDoc(doc CredentialFile, fallbackProvider string) SiteProfile {
@@ -354,16 +363,61 @@ func (s *Service) pollLogin(req pluginapi.AuthLoginPollRequest, callbackID strin
 		return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusError, Message: "login session expired"}, nil
 	}
 
+	if !sess.RetryAfter.IsZero() && now.Before(sess.RetryAfter) {
+		return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusPending}, nil
+	}
+
 	q := url.Values{}
 	q.Set("nonce", sess.State)
 	q.Set("verifier", sess.Verifier)
 	q.Set("challenge_method", "S256")
 	pollURL := sess.Site.Origin + deviceTokenPollPath + "?" + q.Encode()
 
-	resp, err := s.doHTTP(callbackID, http.MethodGet, pollURL, desktopHeaders(""), nil)
+	resp, err := s.doHTTP(callbackID, http.MethodGet, pollURL, desktopHeadersForSite(sess.Site, ""), nil)
 	if err != nil {
 		return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusPending}, nil
 	}
+	flowState := strings.ToLower(strings.TrimSpace(resp.Headers.Get("X-Device-Flow-State")))
+	flowReason := strings.TrimSpace(resp.Headers.Get("X-Device-Flow-Failure-Reason"))
+	if flowState == "failed" || flowState == "expired" || flowState == "denied" {
+		s.mu.Lock()
+		delete(s.logins, state)
+		s.mu.Unlock()
+		msg := "device authorization " + flowState
+		if flowReason != "" {
+			msg += ": " + flowReason
+		}
+		return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusError, Message: msg}, nil
+	}
+	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+		s.mu.Lock()
+		cur, exists := s.logins[state]
+		var count int
+		if exists {
+			cur.Transient5xxCount++
+			count = cur.Transient5xxCount
+			if secs := parseRetryAfterSeconds(resp.Headers); secs > 0 {
+				cur.RetryAfter = now.Add(time.Duration(min(secs, 60)) * time.Second)
+			}
+			if count > 3 {
+				delete(s.logins, state)
+			}
+		}
+		s.mu.Unlock()
+		if exists && count <= 3 {
+			return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusPending}, nil
+		}
+		return pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: fmt.Sprintf("device token poll returned HTTP %d", resp.StatusCode),
+		}, nil
+	}
+	s.mu.Lock()
+	if cur, exists := s.logins[state]; exists {
+		cur.Transient5xxCount = 0
+		cur.RetryAfter = time.Time{}
+	}
+	s.mu.Unlock()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusAccepted {
 		return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusPending}, nil
 	}
@@ -441,7 +495,11 @@ type parsedAccountContext struct {
 
 func (s *Service) fetchAccountContext(callbackID, origin, token string) parsedAccountContext {
 	var out parsedAccountContext
-	resp, err := s.doHTTP(callbackID, http.MethodGet, origin+accountContextPath, desktopHeaders(token), nil)
+	site, ok := SiteForOrigin(origin)
+	if !ok {
+		site = SiteCN
+	}
+	resp, err := s.doHTTP(callbackID, http.MethodGet, origin+accountContextPath, desktopHeadersForSite(site, token), nil)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		return out
 	}
@@ -558,7 +616,7 @@ func (s *Service) refreshAuth(req pluginapi.AuthRefreshRequest, callbackID strin
 	rawBody, _ := json.Marshal(payload)
 
 	// Send ONLY refresh_token payload without stale Authorization header.
-	resp, err := s.doHTTP(callbackID, http.MethodPost, cred.Origin+deviceTokenRefreshPath, desktopHeaders(""), rawBody)
+	resp, err := s.doHTTP(callbackID, http.MethodPost, cred.Origin+deviceTokenRefreshPath, desktopHeadersForSite(cred.Site, ""), rawBody)
 	if err != nil {
 		return pluginapi.AuthRefreshResponse{}, err
 	}
@@ -646,7 +704,7 @@ func (s *Service) exchangePersonalAccessToken(callbackID, provider, pat string) 
 		site = SiteIntl
 	}
 	payload, _ := json.Marshal(map[string]string{"personal_token": pat})
-	resp, err := s.doHTTP(callbackID, http.MethodPost, site.Origin+patExchangePath, desktopHeaders(""), payload)
+	resp, err := s.doHTTP(callbackID, http.MethodPost, site.Origin+patExchangePath, desktopHeadersForSite(site, ""), payload)
 	if err != nil {
 		return CredentialFile{}, "", err
 	}
@@ -696,7 +754,7 @@ func (s *Service) exchangePersonalAccessToken(callbackID, provider, pat string) 
 }
 
 func (s *Service) fetchAuthIdentities(callbackID string, cred ResolvedCredential) ([]IdentityItem, error) {
-	resp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+authIdentitiesPath, desktopHeaders(cred.Token), nil)
+	resp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+authIdentitiesPath, desktopHeadersForSite(cred.Site, cred.Token), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -796,7 +854,7 @@ func (s *Service) switchAuthIdentity(callbackID, authIndex, target, orgID, teamI
 		reqBody["team_id"] = strings.TrimSpace(teamID)
 	}
 	rawReq, _ := json.Marshal(reqBody)
-	resp, err := s.doHTTP(callbackID, http.MethodPost, cred.Origin+authSwitchPath, desktopHeaders(cred.Token), rawReq)
+	resp, err := s.doHTTP(callbackID, http.MethodPost, cred.Origin+authSwitchPath, desktopHeadersForSite(cred.Site, cred.Token), rawReq)
 	if err != nil {
 		return CredentialFile{}, err
 	}
@@ -849,7 +907,7 @@ func (s *Service) pingAccount(callbackID, authIndex string) (latencyMs int64, st
 		return 0, 0, "", err
 	}
 	start := time.Now()
-	resp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+pingPath, desktopHeaders(cred.Token), nil)
+	resp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+pingPath, desktopHeadersForSite(cred.Site, cred.Token), nil)
 	latencyMs = time.Since(start).Milliseconds()
 	if err != nil {
 		return latencyMs, 0, err.Error(), err

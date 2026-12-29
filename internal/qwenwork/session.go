@@ -294,7 +294,7 @@ func (s *Service) mintSessionTicket(callbackID string, cred ResolvedCredential, 
 		reqObj["session_id"] = sessionUUID
 	}
 	bodyBytes, _ := json.Marshal(reqObj)
-	resp, err := s.doHTTP(callbackID, http.MethodPost, cred.Origin+desktopSessionsPath, desktopHeaders(cred.Token), bodyBytes)
+	resp, err := s.doHTTP(callbackID, http.MethodPost, cred.Origin+desktopSessionsPath, desktopHeadersForSite(cred.Site, cred.Token), bodyBytes)
 	if err != nil {
 		return nil, err
 	}

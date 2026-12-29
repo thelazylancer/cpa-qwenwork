@@ -13,11 +13,15 @@ import (
 
 func TestDesktopHeaders292AndMaaSFingerprint(t *testing.T) {
 	dh := desktopHeaders("t1")
-	if dh.Get("User-Agent") != "qwenwork/2.9.2" {
+	if dh.Get("User-Agent") != "qwenwork/2.9.4" {
 		t.Fatalf("unexpected desktop UA: %s", dh.Get("User-Agent"))
 	}
-	if dh.Get("X-QwenWork-Version") != "2.9.2" || dh.Get("X-QwenWork-Build") != "26122405" || dh.Get("X-QwenWork-App-Mode") != "general" {
-		t.Fatalf("missing 2.9.2 desktop headers: %+v", dh)
+	if dh.Get("X-QwenWork-Version") != "2.9.4" || dh.Get("X-QwenWork-Build") != "26122601" || dh.Get("X-QwenWork-App-Mode") != "standard" {
+		t.Fatalf("missing 2.9.4 desktop headers: %+v", dh)
+	}
+	ih := desktopHeadersForSite(SiteIntl, "t2")
+	if ih.Get("User-Agent") != "qwenwork/2.1.0" || ih.Get("X-QwenWork-Version") != "2.1.0" || ih.Get("X-QwenWork-Build") != "26120204" || ih.Get("X-QwenWork-App-Mode") != "standard" {
+		t.Fatalf("unexpected intl desktop headers: %+v", ih)
 	}
 
 	mh := buildMaaSHeaders(&sessionTicket{AccessToken: "sk-t2", SessionID: "sess-1"}, "seed", true, protoAnthropic)

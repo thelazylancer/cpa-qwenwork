@@ -1,6 +1,7 @@
 package qwenwork
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"path"
@@ -87,7 +88,11 @@ type rawChatModeItem struct {
 	PriceFactor         *float64           `json:"price_factor"`
 	ShowZeroPriceFactor bool               `json:"show_zero_price_factor"`
 	IsVL                bool               `json:"is_vl"`
+	Vision              bool               `json:"vision"`
 	IsReasoning         bool               `json:"is_reasoning"`
+	ThinkingConfig      *struct {
+		Enabled bool `json:"enabled"`
+	} `json:"thinking_config"`
 	MaxInputTokens      int64              `json:"max_input_tokens"`
 	MaxOutputTokens     int64              `json:"max_output_tokens"`
 	ModelParams         map[string]any     `json:"model_params"`
@@ -113,8 +118,39 @@ func normalizeCatalogFormat(raw string) (string, bool) {
 
 // ParseChatModesCatalog parses /api/desktop/chat-modes (schema v2) into normalized ModelMeta entries.
 func ParseChatModesCatalog(body []byte) []ModelMeta {
+	return ParseChatModesCatalogForSite(body, SiteCN)
+}
+
+func mergeServerModelRaw(raw map[string]json.RawMessage) map[string]json.RawMessage {
+	merged := make(map[string]json.RawMessage, len(raw))
+	for _, nestedKey := range []string{"server_model", "serverModel"} {
+		nb := bytes.TrimSpace(raw[nestedKey])
+		if len(nb) > 0 && nb[0] == '{' {
+			var sub map[string]json.RawMessage
+			if json.Unmarshal(nb, &sub) == nil {
+				for k, v := range sub {
+					if len(bytes.TrimSpace(v)) > 0 && string(bytes.TrimSpace(v)) != "null" {
+						merged[k] = v
+					}
+				}
+			}
+		}
+	}
+	for k, v := range raw {
+		tv := bytes.TrimSpace(v)
+		if len(tv) > 0 && string(tv) != "null" {
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
+// ParseChatModesCatalogForSite parses /api/desktop/chat-modes (schema v2) with
+// server_model merging, vision alias / thinking_config.enabled fallbacks, and
+// site-specific capability overrides (e.g. intl deepseek-flash supports images).
+func ParseChatModesCatalogForSite(body []byte, site SiteProfile) []ModelMeta {
 	var env struct {
-		Catalog []rawChatModeItem `json:"catalog"`
+		Catalog []json.RawMessage `json:"catalog"`
 	}
 	if json.Unmarshal(body, &env) != nil || len(env.Catalog) == 0 {
 		return nil
@@ -122,7 +158,19 @@ func ParseChatModesCatalog(body []byte) []ModelMeta {
 	// Deduplicate by key; prefer frontier/specific display name over generic routing tier labels.
 	order := make([]string, 0, len(env.Catalog))
 	byKey := make(map[string]ModelMeta, len(env.Catalog))
-	for _, it := range env.Catalog {
+	for _, entryRaw := range env.Catalog {
+		var rawMap map[string]json.RawMessage
+		if json.Unmarshal(entryRaw, &rawMap) != nil || rawMap == nil {
+			continue
+		}
+		mergedRaw, err := json.Marshal(mergeServerModelRaw(rawMap))
+		if err != nil {
+			continue
+		}
+		var it rawChatModeItem
+		if json.Unmarshal(mergedRaw, &it) != nil {
+			continue
+		}
 		key := strings.TrimSpace(it.Key)
 		if key == "" || key == "auto" || key == "default" {
 			continue
@@ -143,6 +191,11 @@ func ParseChatModesCatalog(body []byte) []ModelMeta {
 			pf = *it.PriceFactor
 		}
 		isFree := it.ShowZeroPriceFactor || (it.PriceFactor != nil && *it.PriceFactor == 0)
+		vision := it.IsVL || it.Vision
+		if site.ProviderID == ProviderIntl && strings.EqualFold(key, "deepseek-flash") {
+			vision = true
+		}
+		reasoning := it.IsReasoning || (it.ThinkingConfig != nil && it.ThinkingConfig.Enabled)
 		name := firstNonEmpty(it.I18n.DisplayName["en"], it.I18n.DisplayName["zh"], key)
 		desc := firstNonEmpty(it.I18n.Description["en"], it.I18n.Description["zh"])
 		badges := make([]string, 0, len(it.Badges))
@@ -162,8 +215,8 @@ func ParseChatModesCatalog(body []byte) []ModelMeta {
 			Format:          fmtNorm,
 			PriceFactor:     pf,
 			Free:            isFree,
-			Vision:          it.IsVL,
-			Reasoning:       it.IsReasoning,
+			Vision:          vision,
+			Reasoning:       reasoning,
 			ContextLength:   ctxLen,
 			MaxOutputTokens: it.MaxOutputTokens,
 			ModelParams:     modelParams,
@@ -298,8 +351,8 @@ func (s *Service) discoverModels(callbackID string, cred ResolvedCredential) []M
 	s.mu.Unlock()
 
 	var primary []ModelMeta
-	if resp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+chatModesPath, desktopHeaders(cred.Token), nil); err == nil && resp.StatusCode == http.StatusOK {
-		primary = ParseChatModesCatalog(resp.Body)
+	if resp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+chatModesPath, desktopHeadersForSite(cred.Site, cred.Token), nil); err == nil && resp.StatusCode == http.StatusOK {
+		primary = ParseChatModesCatalogForSite(resp.Body, cred.Site)
 	}
 
 	var secondary []ModelMeta

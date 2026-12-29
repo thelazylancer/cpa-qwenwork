@@ -33,6 +33,7 @@ func sanitizeFinite(v float64) float64 {
 // and Daily Credit Protection decisions.
 type WalletSnapshot struct {
 	AccountKey        string    `json:"account_key"`
+	IdentityKey       string    `json:"identity_key,omitempty"`
 	Label             string    `json:"label"`
 	Provider          string    `json:"provider"`
 	PlanName          string    `json:"plan_name"`
@@ -140,14 +141,23 @@ type walletFlight struct {
 	err  error
 }
 
+func (c ResolvedCredential) walletIdentityKey() string {
+	biz := "0"
+	if c.IsBiz {
+		biz = "1"
+	}
+	return c.accountKey() + "|" + c.OrganizationID + "|" + c.TeamID + "|" + biz
+}
+
 // fetchWalletSnapshot performs read-only account-context + wallets queries and caches the result.
-// Concurrent requests for the same account coalesce via single-flight; errors are never cached.
+// Concurrent requests for the same account identity coalesce via single-flight; errors are never cached.
 func (s *Service) fetchWalletSnapshot(callbackID string, cred ResolvedCredential, force bool) (WalletSnapshot, error) {
 	acctKey := cred.accountKey()
+	idKey := cred.walletIdentityKey()
 	now := s.now()
 	if !force {
 		s.mu.Lock()
-		if snap, ok := s.wallets[acctKey]; ok && now.Sub(snap.FetchedAt) < walletCacheTTL {
+		if snap, ok := s.wallets[acctKey]; ok && snap.IdentityKey == idKey && now.Sub(snap.FetchedAt) < walletCacheTTL {
 			s.mu.Unlock()
 			return snap, nil
 		}
@@ -158,39 +168,38 @@ func (s *Service) fetchWalletSnapshot(callbackID string, cred ResolvedCredential
 	if s.walletFlights == nil {
 		s.walletFlights = map[string]*walletFlight{}
 	}
-	if fl, ok := s.walletFlights[acctKey]; ok {
+	if fl, ok := s.walletFlights[idKey]; ok {
 		s.mu.Unlock()
 		<-fl.done
 		return fl.snap, fl.err
 	}
 	fl := &walletFlight{done: make(chan struct{})}
-	s.walletFlights[acctKey] = fl
+	s.walletFlights[idKey] = fl
 	s.mu.Unlock()
 
 	defer func() {
 		if r := recover(); r != nil {
 			fl.err = fault("internal_error", "cpa-qwenwork: wallet fetch panicked", http.StatusInternalServerError)
 			s.mu.Lock()
-			delete(s.walletFlights, acctKey)
+			delete(s.walletFlights, idKey)
 			s.mu.Unlock()
 			close(fl.done)
 			panic(r)
 		}
 		s.mu.Lock()
-		delete(s.walletFlights, acctKey)
+		delete(s.walletFlights, idKey)
 		s.mu.Unlock()
 		close(fl.done)
 	}()
 
-	snap, err := s.fetchWalletSnapshotOnce(callbackID, cred, acctKey, now)
+	snap, err := s.fetchWalletSnapshotOnce(callbackID, cred, acctKey, idKey, now)
 	fl.snap = snap
 	fl.err = err
 	return snap, err
 }
 
-func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCredential, acctKey string, now time.Time) (WalletSnapshot, error) {
-
-	ctxResp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+accountContextPath, desktopHeaders(cred.Token), nil)
+func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCredential, acctKey, idKey string, now time.Time) (WalletSnapshot, error) {
+	ctxResp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+accountContextPath, desktopHeadersForSite(cred.Site, cred.Token), nil)
 	if err != nil {
 		return WalletSnapshot{}, err
 	}
@@ -211,8 +220,9 @@ func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCreden
 		(ctxData.Data.Plan.IsPersonalVersion != nil && !*ctxData.Data.Plan.IsPersonalVersion) ||
 		strings.EqualFold(strings.TrimSpace(ctxData.Data.Plan.PID), "qwen-office-enterprise")
 	snap := WalletSnapshot{
-		AccountKey: acctKey,
-		Label:      cred.Label,
+		AccountKey:  acctKey,
+		IdentityKey: idKey,
+		Label:       cred.Label,
 		Provider:   cred.Provider,
 		PlanName:   firstNonEmpty(ctxData.Data.Plan.Name, cred.PlanName, "Free"),
 		IsBiz:      isEnterprise,
@@ -226,7 +236,7 @@ func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCreden
 
 	// Enterprise accounts report authoritative quotas via /api/v2/quota/usage.
 	if snap.IsBiz {
-		if uResp, uErr := s.doHTTP(callbackID, http.MethodGet, cred.Origin+enterpriseUsagePath, desktopHeaders(cred.Token), nil); uErr == nil && uResp.StatusCode == http.StatusOK {
+		if uResp, uErr := s.doHTTP(callbackID, http.MethodGet, cred.Origin+enterpriseUsagePath, desktopHeadersForSite(cred.Site, cred.Token), nil); uErr == nil && uResp.StatusCode == http.StatusOK {
 			var eu enterpriseUsageResp
 			if json.Unmarshal(uResp.Body, &eu) == nil {
 				gotUID := firstNonEmpty(strings.TrimSpace(eu.Data.UserID), strings.TrimSpace(eu.Data.UserIDCamel))
@@ -297,7 +307,7 @@ func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCreden
 				}
 			}
 		}
-		if sResp, sErr := s.doHTTP(callbackID, http.MethodGet, cred.Origin+enterpriseQuotaPath, desktopHeaders(cred.Token), nil); sErr == nil && sResp.StatusCode == http.StatusOK {
+		if sResp, sErr := s.doHTTP(callbackID, http.MethodGet, cred.Origin+enterpriseQuotaPath, desktopHeadersForSite(cred.Site, cred.Token), nil); sErr == nil && sResp.StatusCode == http.StatusOK {
 			var es enterpriseSettingsQuotaResp
 			if json.Unmarshal(sResp.Body, &es) == nil {
 				gotUID := firstNonEmpty(strings.TrimSpace(es.Data.UserID), strings.TrimSpace(es.Data.UserIDCamel))
@@ -314,7 +324,7 @@ func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCreden
 
 	// Personal accounts expose granular daily / monthly / long-term wallets.
 	if !snap.IsBiz {
-		if wResp, wErr := s.doHTTP(callbackID, http.MethodGet, cred.Origin+walletsPath, desktopHeaders(cred.Token), nil); wErr == nil && wResp.StatusCode == http.StatusOK {
+		if wResp, wErr := s.doHTTP(callbackID, http.MethodGet, cred.Origin+walletsPath, desktopHeadersForSite(cred.Site, cred.Token), nil); wErr == nil && wResp.StatusCode == http.StatusOK {
 			var wd walletsAPIResp
 			if json.Unmarshal(wResp.Body, &wd) == nil {
 				if wd.Data.DailyCredits.TotalBalance != nil {
