@@ -218,6 +218,9 @@ func (s *Service) prepareExecution(req executorRPCRequest, stream bool) (prepare
 	case protoOpenAIResponses:
 		openAIBody = responsesRequestToOpenAI(body)
 	}
+	if err := validateOpenAIImageLimits(openAIBody); err != nil {
+		return preparedExecution{}, err
+	}
 
 	seed := extractConversationSeedForProtocol(body, clientProto)
 	body["stream"] = stream
@@ -492,7 +495,11 @@ func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, e
 				return pluginapi.ExecutorResponse{}, abiErr
 			}
 
-			outPayload, convErr := s.convertNonStreamResponse(resp.Body, upProto, prep.ClientProto, prep.DisplayModel)
+			respBody := resp.Body
+			if agg, ok := aggregateSSECompletionIfNeeded(respBody, resp.Headers.Get("Content-Type")); ok {
+				respBody = agg
+			}
+			outPayload, convErr := s.convertNonStreamResponse(respBody, upProto, prep.ClientProto, prep.DisplayModel)
 			if convErr != nil {
 				abiErr := asABIError(convErr)
 				lastErr = abiErr

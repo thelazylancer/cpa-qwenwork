@@ -1,7 +1,9 @@
 package qwenwork
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -180,6 +182,7 @@ func prepareNativeUpstreamBody(raw map[string]any, model ModelMeta, upstreamMode
 	protected := map[string]bool{
 		"model": true, "messages": true, "system": true, "tools": true,
 		"stream": true, "stream_options": true, "max_tokens": true,
+		"max_completion_tokens": true,
 		"instructions": true, "input": true, "max_output_tokens": true,
 		"thinking": true, "output_config": true, "reasoning_effort": true,
 	}
@@ -196,9 +199,13 @@ func prepareNativeUpstreamBody(raw map[string]any, model ModelMeta, upstreamMode
 
 	switch proto {
 	case protoOpenAIChat:
+		normalizeOpenAIChatDeveloperRoles(body)
 		if maxOut := modelOutputTokenLimit(model); maxOut > 0 {
 			if reqMax := positiveInt64(body["max_tokens"]); reqMax > maxOut {
 				body["max_tokens"] = maxOut
+			}
+			if reqMaxComp := positiveInt64(body["max_completion_tokens"]); reqMaxComp > maxOut {
+				body["max_completion_tokens"] = maxOut
 			}
 		}
 		if stream {
@@ -233,6 +240,110 @@ func prepareNativeUpstreamBody(raw map[string]any, model ModelMeta, upstreamMode
 	}
 	sanitizeToolSchemas(body, upstreamModel)
 	return body
+}
+
+const (
+	maxRequestImages      = 32
+	maxRequestImageBytes  = 1 << 20 // 1 MiB decoded per data URL image
+	maxRequestImagesTotal = 6 << 20 // 6 MiB decoded total
+)
+
+// normalizeOpenAIChatDeveloperRoles rewrites OpenAI role:"developer" messages
+// to "system" for same-protocol QwenWork MaaS passthrough (avoids HTTP 400
+// unknown role developer).
+func normalizeOpenAIChatDeveloperRoles(body map[string]any) {
+	msgs, ok := body["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, item := range msgs {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if role, ok := m["role"].(string); ok && strings.EqualFold(strings.TrimSpace(role), "developer") {
+			m["role"] = "system"
+		}
+	}
+}
+
+func decodedDataURLBytes(rawURL string) (int, bool) {
+	trimmed := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "data:") {
+		return 0, false
+	}
+	comma := strings.IndexByte(trimmed, ',')
+	if comma < 0 {
+		return 0, false
+	}
+	meta := strings.ToLower(trimmed[:comma])
+	if !strings.Contains(meta, ";base64") {
+		return len(trimmed) - comma - 1, true
+	}
+	payload := strings.TrimSpace(trimmed[comma+1:])
+	// Strip ASCII whitespace inside base64 payloads before decoding length estimate.
+	cleaned := strings.NewReplacer("\n", "", "\r", "", " ", "", "\t", "").Replace(payload)
+	enc := base64.StdEncoding
+	if !strings.Contains(cleaned, "=") && len(cleaned)%4 != 0 {
+		enc = base64.RawStdEncoding
+	}
+	decoded, err := enc.DecodeString(cleaned)
+	if err != nil {
+		return (len(cleaned) * 3) / 4, true
+	}
+	return len(decoded), true
+}
+
+// validateOpenAIImageLimits enforces client-side preflight image count and
+// decoded base64 byte limits matching upstream QwenWork MaaS constraints.
+// External http(s) URLs count toward the image total only.
+func validateOpenAIImageLimits(openAIBody map[string]any) error {
+	msgs, ok := openAIBody["messages"].([]any)
+	if !ok {
+		return nil
+	}
+	var count, totalBytes int
+	for _, item := range msgs {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		parts, ok := m["content"].([]any)
+		if !ok {
+			continue
+		}
+		for _, p := range parts {
+			pm, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			ptype, _ := pm["type"].(string)
+			if ptype != "image_url" && ptype != "input_image" {
+				continue
+			}
+			var rawURL string
+			switch v := pm["image_url"].(type) {
+			case string:
+				rawURL = v
+			case map[string]any:
+				rawURL, _ = v["url"].(string)
+			}
+			count++
+			if count > maxRequestImages {
+				return fault(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("cpa-qwenwork: image_limit_exceeded: too many images (%d > %d)", count, maxRequestImages), http.StatusBadRequest)
+			}
+			if sz, isData := decodedDataURLBytes(rawURL); isData {
+				if sz > maxRequestImageBytes {
+					return fault(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("cpa-qwenwork: image_limit_exceeded: image exceeds 1 MiB decoded limit (%d bytes)", sz), http.StatusBadRequest)
+				}
+				totalBytes += sz
+				if totalBytes > maxRequestImagesTotal {
+					return fault(pluginabi.ErrorCodeRequestScoped, fmt.Sprintf("cpa-qwenwork: image_limit_exceeded: total images exceed 6 MiB decoded limit (%d bytes)", totalBytes), http.StatusBadRequest)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func positiveInt64(v any) int64 {

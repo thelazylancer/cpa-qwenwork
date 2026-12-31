@@ -1,6 +1,7 @@
 package qwenwork
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -241,6 +242,167 @@ func truncateMsg(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen]
+}
+
+// aggregateSSECompletionIfNeeded converts an unexpected SSE response returned
+// for a non-streaming OpenAI chat request into a single chat.completion JSON object.
+func aggregateSSECompletionIfNeeded(raw []byte, contentType string) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return raw, false
+	}
+	isSSE := strings.Contains(strings.ToLower(contentType), "text/event-stream")
+	if !isSSE {
+		if trimmed[0] == '{' {
+			return raw, false
+		}
+		if !bytes.HasPrefix(trimmed, []byte("data:")) && !bytes.HasPrefix(trimmed, []byte("event:")) {
+			return raw, false
+		}
+	}
+	lines := strings.Split(string(trimmed), "\n")
+	var (
+		id           string
+		model        string
+		created      any
+		finishReason any
+		usage        any
+		role         = "assistant"
+		contentBuf   strings.Builder
+		reasonBuf    strings.Builder
+		toolByIndex  = map[int]map[string]any{}
+		seenData     bool
+	)
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var chunk map[string]any
+		if json.Unmarshal([]byte(payload), &chunk) != nil || chunk == nil {
+			continue
+		}
+		seenData = true
+		if id == "" {
+			if s, ok := chunk["id"].(string); ok {
+				id = s
+			}
+		}
+		if model == "" {
+			if s, ok := chunk["model"].(string); ok {
+				model = s
+			}
+		}
+		if created == nil && chunk["created"] != nil {
+			created = chunk["created"]
+		}
+		if chunk["usage"] != nil {
+			usage = chunk["usage"]
+		}
+		choices, _ := chunk["choices"].([]any)
+		for _, ch := range choices {
+			cm, ok := ch.(map[string]any)
+			if !ok {
+				continue
+			}
+			if cm["finish_reason"] != nil {
+				finishReason = cm["finish_reason"]
+			}
+			delta, _ := cm["delta"].(map[string]any)
+			if delta == nil {
+				continue
+			}
+			if r, ok := delta["role"].(string); ok && r != "" {
+				role = r
+			}
+			if s, ok := delta["content"].(string); ok {
+				contentBuf.WriteString(s)
+			}
+			if s, ok := delta["reasoning_content"].(string); ok {
+				reasonBuf.WriteString(s)
+			}
+			if tcs, ok := delta["tool_calls"].([]any); ok {
+				for _, tc := range tcs {
+					tm, ok := tc.(map[string]any)
+					if !ok {
+						continue
+					}
+					idx := int(positiveInt64(tm["index"]))
+					cur := toolByIndex[idx]
+					if cur == nil {
+						cur = map[string]any{
+							"id":       "",
+							"type":     "function",
+							"function": map[string]any{"name": "", "arguments": ""},
+						}
+						toolByIndex[idx] = cur
+					}
+					if s, ok := tm["id"].(string); ok && s != "" {
+						cur["id"] = s
+					}
+					if s, ok := tm["type"].(string); ok && s != "" {
+						cur["type"] = s
+					}
+					if fn, ok := tm["function"].(map[string]any); ok {
+						cfn := cur["function"].(map[string]any)
+						if n, ok := fn["name"].(string); ok && n != "" {
+							cfn["name"] = cfn["name"].(string) + n
+						}
+						if a, ok := fn["arguments"].(string); ok && a != "" {
+							cfn["arguments"] = cfn["arguments"].(string) + a
+						}
+					}
+				}
+			}
+		}
+	}
+	if !seenData {
+		return raw, false
+	}
+	msg := map[string]any{"role": role, "content": contentBuf.String()}
+	if reasonBuf.Len() > 0 {
+		msg["reasoning_content"] = reasonBuf.String()
+	}
+	if len(toolByIndex) > 0 {
+		tools := make([]map[string]any, 0, len(toolByIndex))
+		for i := 0; i < len(toolByIndex); i++ {
+			if t, ok := toolByIndex[i]; ok {
+				tools = append(tools, t)
+			}
+		}
+		msg["tool_calls"] = tools
+		if contentBuf.Len() == 0 {
+			msg["content"] = nil
+		}
+	}
+	if finishReason == nil {
+		finishReason = "stop"
+	}
+	out := map[string]any{
+		"object":  "chat.completion",
+		"choices": []map[string]any{{"index": 0, "message": msg, "finish_reason": finishReason}},
+	}
+	if id != "" {
+		out["id"] = id
+	}
+	if model != "" {
+		out["model"] = model
+	}
+	if created != nil {
+		out["created"] = created
+	}
+	if usage != nil {
+		out["usage"] = usage
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return raw, false
+	}
+	return encoded, true
 }
 
 // normalizeOpenAICompletionJSON cleans usage integers, routes leading <think>...</think>

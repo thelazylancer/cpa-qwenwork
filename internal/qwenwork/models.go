@@ -48,11 +48,15 @@ var staticCNModels = []ModelMeta{
 	{ID: "qwen4-max", DisplayName: "Qwen4-Max", Format: formatAnthropic, PriceFactor: 1.4, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "qwen3.8-max", DisplayName: "Qwen3.8-Max", Format: formatOpenAIChat, PriceFactor: 1.9, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "minimax-m4", DisplayName: "MiniMax-M4", Format: formatAnthropic, PriceFactor: 0.72, Vision: true, Reasoning: true, ContextLength: 500000},
-	{ID: "minimax-m3.1-flash", DisplayName: "MiniMax-M3.1-Flash", Format: formatAnthropic, PriceFactor: 0.2, Vision: true, Reasoning: true, ContextLength: 1000000},
+	{ID: "minimax-m3.1-flash", DisplayName: "MiniMax-M3.1-Flash", Format: formatAnthropic, PriceFactor: 0.8, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "glm-5.4", DisplayName: "GLM-5.4", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "glm-5.3", DisplayName: "GLM-5.3", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: false, Reasoning: true, ContextLength: 1000000},
 	{ID: "glm-5.3-flash", DisplayName: "GLM-5.3-Flash", Format: formatOpenAIChat, PriceFactor: 0.2, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "kimi-k3.1-pro", DisplayName: "Kimi-K3.1-Pro", Format: formatOpenAIChat, PriceFactor: 2.6, Vision: true, Reasoning: true, ContextLength: 1000000},
+	{ID: "kimi-k3.2-flash", DisplayName: "Kimi-K3.2-Flash", Format: formatOpenAIChat, PriceFactor: 0.2, Vision: true, Reasoning: true, ContextLength: 1000000},
+	{ID: "step-5", DisplayName: "Step-5", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: true, Reasoning: true, ContextLength: 1000000},
+	{ID: "ling-3.1-flash", DisplayName: "Ling-3.1-Flash", Format: formatOpenAIChat, PriceFactor: 0.2, Vision: false, Reasoning: true, ContextLength: 1000000},
+	{ID: "deepseek-v4-pro", DisplayName: "DeepSeek-V4-Pro", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: false, Reasoning: true, ContextLength: 1000000},
 }
 
 var staticIntlModels = []ModelMeta{
@@ -62,11 +66,15 @@ var staticIntlModels = []ModelMeta{
 	{ID: "qwen4-max", DisplayName: "Qwen4-Max", Format: formatAnthropic, PriceFactor: 1.4, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "qwen3.8-max", DisplayName: "Qwen3.8-Max", Format: formatOpenAIChat, PriceFactor: 1.9, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "minimax-m4", DisplayName: "MiniMax-M4", Format: formatAnthropic, PriceFactor: 0.72, Vision: true, Reasoning: true, ContextLength: 500000},
-	{ID: "minimax-m3.1-flash", DisplayName: "MiniMax-M3.1-Flash", Format: formatAnthropic, PriceFactor: 0.2, Vision: true, Reasoning: true, ContextLength: 1000000},
+	{ID: "minimax-m3.1-flash", DisplayName: "MiniMax-M3.1-Flash", Format: formatAnthropic, PriceFactor: 0.8, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "glm-5.4", DisplayName: "GLM-5.4", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "glm-5.3", DisplayName: "GLM-5.3", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: false, Reasoning: true, ContextLength: 1000000},
 	{ID: "glm-5.3-flash", DisplayName: "GLM-5.3-Flash", Format: formatOpenAIChat, PriceFactor: 0.2, Vision: true, Reasoning: true, ContextLength: 1000000},
 	{ID: "kimi-k3.1-pro", DisplayName: "Kimi-K3.1-Pro", Format: formatOpenAIChat, PriceFactor: 2.6, Vision: true, Reasoning: true, ContextLength: 1000000},
+	{ID: "kimi-k3.2-flash", DisplayName: "Kimi-K3.2-Flash", Format: formatOpenAIChat, PriceFactor: 0.2, Vision: true, Reasoning: true, ContextLength: 1000000},
+	{ID: "step-5", DisplayName: "Step-5", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: true, Reasoning: true, ContextLength: 1000000},
+	{ID: "ling-3.1-flash", DisplayName: "Ling-3.1-Flash", Format: formatOpenAIChat, PriceFactor: 0.2, Vision: false, Reasoning: true, ContextLength: 1000000},
+	{ID: "deepseek-v4-pro", DisplayName: "DeepSeek-V4-Pro", Format: formatOpenAIChat, PriceFactor: 1.0, Vision: false, Reasoning: true, ContextLength: 1000000},
 }
 
 func staticModelsForSite(site SiteProfile) []ModelMeta {
@@ -456,6 +464,10 @@ func buildModelInfos(defs []ModelMeta, prefix, owner string) []pluginapi.ModelIn
 		if ctxLen <= 0 {
 			ctxLen = 131072
 		}
+		outLimit := m.MaxOutputTokens
+		if outLimit <= 0 {
+			outLimit = 32768
+		}
 		out = append(out, pluginapi.ModelInfo{
 			ID:                         id,
 			Object:                     "model",
@@ -465,9 +477,9 @@ func buildModelInfos(defs []ModelMeta, prefix, owner string) []pluginapi.ModelIn
 			Name:                       m.ID,
 			Description:                m.Description,
 			InputTokenLimit:            ctxLen,
-			OutputTokenLimit:           32768,
+			OutputTokenLimit:           outLimit,
 			ContextLength:              ctxLen,
-			MaxCompletionTokens:        32768,
+			MaxCompletionTokens:        outLimit,
 			SupportedGenerationMethods: []string{"chat"},
 			SupportedParameters:        []string{"temperature", "top_p", "max_tokens", "stream", "tools", "tool_choice"},
 			SupportedInputModalities:   mods,

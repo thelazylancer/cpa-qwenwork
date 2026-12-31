@@ -40,6 +40,7 @@ type WalletSnapshot struct {
 	IsBiz             bool      `json:"is_biz"`
 	RemainingTotal    float64   `json:"remaining_total"`
 	HasDaily          bool      `json:"has_daily"`
+	DailyWindowActive bool      `json:"daily_window_active,omitempty"`
 	DailyBalance      float64   `json:"daily_balance"`
 	DailyResetAt      time.Time `json:"daily_reset_at,omitempty"`
 	MonthlyBalance    float64   `json:"monthly_balance"`
@@ -330,6 +331,9 @@ func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCreden
 				if wd.Data.DailyCredits.TotalBalance != nil {
 					snap.HasDaily = true
 					snap.DailyBalance = *wd.Data.DailyCredits.TotalBalance
+					if snap.DailyBalance > 0 {
+						snap.DailyWindowActive = true
+					}
 				}
 				if wd.Data.MonthlyCredits.TotalBalance != nil {
 					snap.MonthlyBalance = *wd.Data.MonthlyCredits.TotalBalance
@@ -346,6 +350,9 @@ func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCreden
 					until := t.Sub(now)
 					switch {
 					case until <= 36*time.Hour:
+						if t.After(now) {
+							snap.DailyWindowActive = true
+						}
 						if snap.DailyResetAt.IsZero() || t.Before(snap.DailyResetAt) {
 							snap.DailyResetAt = t
 						}
@@ -525,6 +532,9 @@ func (s *Service) checkDailyCreditProtection(callbackID string, cred ResolvedCre
 	}
 	snap, err := s.fetchWalletSnapshot(callbackID, cred, false)
 	if err != nil || !snap.HasDaily || snap.IsBiz {
+		return false, 0, ""
+	}
+	if !snap.DailyWindowActive && snap.LongtermBal <= 0 {
 		return false, 0, ""
 	}
 	if snap.DailyBalance > reserve {
