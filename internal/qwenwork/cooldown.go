@@ -18,8 +18,12 @@ const (
 	cooldownOKReset            = 3
 	cooldownStreakTTL          = 10 * time.Minute
 	cooldownUnavailableTTL     = 6 * time.Hour
+	cooldownQuotaExhaustedTTL  = 24 * time.Hour
+	cooldownQuotaMinTTL        = 1 * time.Hour
 	cooldownReasonRateLimit    = "rate_limit"
 	cooldownReasonUnavail      = "unavailable"
+	cooldownReasonQuota        = "quota_exhausted"
+	cooldownAccountModel       = "*"
 )
 
 type modelCooldownEntry struct {
@@ -133,6 +137,38 @@ func (s *Service) recordModelRateLimitMode(accountKey, model string, retryAfterS
 	s.cooldowns[key] = entry
 }
 
+func (s *Service) recordAccountQuotaCooldown(accountKey string, dur time.Duration) {
+	if dur < cooldownQuotaMinTTL {
+		dur = cooldownQuotaMinTTL
+	}
+	if dur > cooldownQuotaExhaustedTTL {
+		dur = cooldownQuotaExhaustedTTL
+	}
+	key := cooldownKey(accountKey, cooldownAccountModel)
+	now := s.now()
+	exp := now.Add(dur)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur := s.cooldowns[key]; cur != nil && !cur.ExpiresAt.IsZero() && cur.ExpiresAt.After(exp) {
+		// Keep a longer existing cooldown window.
+		return
+	}
+	s.cooldowns[key] = &modelCooldownEntry{
+		AccountKey:  strings.TrimSpace(accountKey),
+		Model:       cooldownAccountModel,
+		Reason:      cooldownReasonQuota,
+		Source:      "upstream",
+		Consecutive: 1,
+		LastEventAt: now,
+		ExpiresAt:   exp,
+	}
+}
+
+func (s *Service) isAccountQuotaCooling(accountKey string) (bool, int) {
+	cooling, rem, _ := s.isModelCooling(accountKey, cooldownAccountModel)
+	return cooling, rem
+}
+
 func (s *Service) recordModelUnavailable(accountKey, model string) {
 	key := cooldownKey(accountKey, model)
 	now := s.now()
@@ -153,9 +189,11 @@ func (s *Service) recordModelUnavailable(accountKey, model string) {
 // clearing a rate-limit streak so flapping models do not repeatedly bypass backoff.
 func (s *Service) recordModelSuccess(accountKey, model string) {
 	key := cooldownKey(accountKey, model)
+	acctWideKey := cooldownKey(accountKey, cooldownAccountModel)
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.cooldowns, acctWideKey)
 	cur := s.cooldowns[key]
 	if cur == nil {
 		return

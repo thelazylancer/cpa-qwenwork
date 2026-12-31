@@ -64,7 +64,14 @@ func isQuotaExhausted(status int, body []byte) bool {
 	return strings.Contains(low, "insufficient") ||
 		strings.Contains(low, "credit") ||
 		strings.Contains(low, "balance") ||
-		strings.Contains(low, "quota exceeded")
+		strings.Contains(low, "quota exceeded") ||
+		strings.Contains(low, "quota_exceeded") ||
+		strings.Contains(low, "out of credits") ||
+		strings.Contains(low, "no credits") ||
+		strings.Contains(low, "余额不足") ||
+		strings.Contains(low, "积分不足") ||
+		strings.Contains(low, "额度不足") ||
+		strings.Contains(low, "额度已用完")
 }
 
 func (s *Service) openUpstreamStream(callbackID, target string, headers http.Header, body []byte) (upstreamStream, error) {
@@ -322,10 +329,58 @@ func (s *Service) classifyUpstreamError(status int, headers http.Header, body []
 }
 
 func (s *Service) shouldFallbackAfterError(status int, body []byte, abiErr *pluginabi.Error) bool {
+	if abiErr != nil && abiErr.Code == pluginabi.ErrorCodeCredentialQuota && abiErr.CredentialScoped {
+		return false
+	}
 	if isQuotaOrRateLimit(status, body) || isModelUnavailableError(status, body) || status >= 500 {
 		return true
 	}
 	return abiErr != nil && abiErr.Retryable
+}
+
+func (s *Service) handleUpstreamFailure(callbackID string, cred ResolvedCredential, model string, status int, headers http.Header, body []byte) *pluginabi.Error {
+	acctKey := cred.accountKey()
+	if isQuotaExhausted(status, body) {
+		s.invalidateWalletCache(acctKey)
+		var snapPtr *WalletSnapshot
+		if callbackID != "" && s.RPC != nil {
+			if snap, wErr := s.fetchWalletSnapshot(callbackID, cred, true); wErr == nil {
+				snapPtr = &snap
+			}
+		}
+		dur := quotaExhaustedCooldownDuration(snapPtr, s.now())
+		s.recordAccountQuotaCooldown(acctKey, dur)
+		retrySec := max(1, int(math.Ceil(dur.Seconds())))
+		return &pluginabi.Error{
+			Code:              pluginabi.ErrorCodeCredentialQuota,
+			Message:           fmt.Sprintf("cpa-qwenwork: account quota exhausted for %s (HTTP %d; cooling %ds)", cred.Label, status, retrySec),
+			HTTPStatus:        http.StatusTooManyRequests,
+			Retryable:         true,
+			RetryAfterSeconds: retrySec,
+			CredentialScoped:  true,
+		}
+	}
+	if isQuotaOrRateLimit(status, body) {
+		if callbackID != "" && s.RPC != nil {
+			if snap, wErr := s.fetchWalletSnapshot(callbackID, cred, true); wErr == nil && walletSnapshotExhausted(snap) {
+				dur := quotaExhaustedCooldownDuration(&snap, s.now())
+				s.recordAccountQuotaCooldown(acctKey, dur)
+				retrySec := max(1, int(math.Ceil(dur.Seconds())))
+				return &pluginabi.Error{
+					Code:              pluginabi.ErrorCodeCredentialQuota,
+					Message:           fmt.Sprintf("cpa-qwenwork: account quota exhausted for %s (remaining %.2f; cooling %ds)", cred.Label, snap.RemainingTotal, retrySec),
+					HTTPStatus:        http.StatusTooManyRequests,
+					Retryable:         true,
+					RetryAfterSeconds: retrySec,
+					CredentialScoped:  true,
+				}
+			}
+		}
+		s.recordModelRateLimit(acctKey, model, parseRetryAfterSeconds(headers))
+		return s.classifyUpstreamError(status, headers, body)
+	}
+	s.recordUpstreamOutcome(cred, model, status, headers, body)
+	return s.classifyUpstreamError(status, headers, body)
 }
 
 func (s *Service) recordUpstreamOutcome(cred ResolvedCredential, model string, status int, headers http.Header, body []byte) {
@@ -430,6 +485,17 @@ func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, e
 			CredentialScoped:  true,
 		}
 	}
+	if cooling, rem := s.isAccountQuotaCooling(acctKey); cooling {
+		s.recordEvent(prep.Cred, prep.DisplayModel, prep.Candidates[0], false, "account_quota_cooling (source=gateway)")
+		return pluginapi.ExecutorResponse{}, &pluginabi.Error{
+			Code:              pluginabi.ErrorCodeCredentialQuota,
+			Message:           fmt.Sprintf("cpa-qwenwork: account quota exhausted for %s (source=gateway; cooling %ds)", prep.Cred.Label, rem),
+			HTTPStatus:        http.StatusTooManyRequests,
+			Retryable:         true,
+			RetryAfterSeconds: rem,
+			CredentialScoped:  true,
+		}
+	}
 
 	candidates, minRetrySec, allCooling := s.filterCoolingCandidates(acctKey, prep.Candidates)
 	if allCooling {
@@ -485,8 +551,7 @@ func (s *Service) execute(req executorRPCRequest) (pluginapi.ExecutorResponse, e
 					mended++
 					continue
 				}
-				s.recordUpstreamOutcome(prep.Cred, candidate, resp.StatusCode, resp.Headers, resp.Body)
-				abiErr := s.classifyUpstreamError(resp.StatusCode, resp.Headers, resp.Body)
+				abiErr := s.handleUpstreamFailure(req.Callback, prep.Cred, candidate, resp.StatusCode, resp.Headers, resp.Body)
 				lastErr = abiErr
 				if idx+1 < len(candidates) && s.shouldFallbackAfterError(resp.StatusCode, resp.Body, abiErr) {
 					break
@@ -767,6 +832,17 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 			CredentialScoped:  true,
 		}
 	}
+	if cooling, rem := s.isAccountQuotaCooling(acctKey); cooling {
+		s.recordEvent(prep.Cred, prep.DisplayModel, prep.Candidates[0], false, "account_quota_cooling (source=gateway)")
+		return nil, &pluginabi.Error{
+			Code:              pluginabi.ErrorCodeCredentialQuota,
+			Message:           fmt.Sprintf("cpa-qwenwork: account quota exhausted for %s (source=gateway; cooling %ds)", prep.Cred.Label, rem),
+			HTTPStatus:        http.StatusTooManyRequests,
+			Retryable:         true,
+			RetryAfterSeconds: rem,
+			CredentialScoped:  true,
+		}
+	}
 
 	candidates, minRetrySec, allCooling := s.filterCoolingCandidates(acctKey, prep.Candidates)
 	if allCooling {
@@ -834,8 +910,7 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 					mended++
 					continue
 				}
-				s.recordUpstreamOutcome(prep.Cred, candidate, cand.Status, cand.Headers, errBody)
-				abiErr := s.classifyUpstreamError(cand.Status, cand.Headers, errBody)
+				abiErr := s.handleUpstreamFailure(req.Callback, prep.Cred, candidate, cand.Status, cand.Headers, errBody)
 				lastErr = abiErr
 				if idx+1 < len(candidates) && s.shouldFallbackAfterError(cand.Status, errBody, abiErr) {
 					break
@@ -886,7 +961,11 @@ func (s *Service) executeStream(req executorRPCRequest) (map[string]any, error) 
 			if preErr != nil {
 				s.closeUpstreamStream(cand.ID)
 				abiErr := asABIError(preErr)
-				s.recordUpstreamOutcome(prep.Cred, candidate, abiErr.HTTPStatus, cand.Headers, []byte(abiErr.Message))
+				if isQuotaOrRateLimit(abiErr.HTTPStatus, []byte(abiErr.Message)) {
+					abiErr = s.handleUpstreamFailure(req.Callback, prep.Cred, candidate, abiErr.HTTPStatus, cand.Headers, []byte(abiErr.Message))
+				} else {
+					s.recordUpstreamOutcome(prep.Cred, candidate, abiErr.HTTPStatus, cand.Headers, []byte(abiErr.Message))
+				}
 				lastErr = abiErr
 				if idx+1 < len(candidates) && s.shouldFallbackAfterError(abiErr.HTTPStatus, []byte(abiErr.Message), abiErr) {
 					break

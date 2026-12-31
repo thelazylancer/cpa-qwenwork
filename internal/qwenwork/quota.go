@@ -56,6 +56,7 @@ type WalletSnapshot struct {
 	AddOnRemaining    *float64  `json:"addon_remaining,omitempty"`
 	SharedRemaining   *float64  `json:"shared_remaining,omitempty"`
 	Exceeded          bool      `json:"exceeded"`
+	HasQuotaData      bool      `json:"-"`
 	FetchedAt         time.Time `json:"fetched_at"`
 }
 
@@ -232,6 +233,7 @@ func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCreden
 	}
 	if ctxData.Data.Quota.Remaining != nil {
 		snap.RemainingTotal = sanitizeFinite(*ctxData.Data.Quota.Remaining)
+		snap.HasQuotaData = true
 	}
 	expectedUID := firstNonEmpty(strings.TrimSpace(ctxData.Data.User.ID), strings.TrimSpace(cred.UID))
 
@@ -255,6 +257,7 @@ func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCreden
 						}
 						if uq.Remaining != nil {
 							snap.RemainingTotal = sanitizeFinite(*uq.Remaining)
+							snap.HasQuotaData = true
 						}
 						if uq.Percentage != nil {
 							pct := sanitizeFinite(*uq.Percentage)
@@ -330,15 +333,18 @@ func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCreden
 			if json.Unmarshal(wResp.Body, &wd) == nil {
 				if wd.Data.DailyCredits.TotalBalance != nil {
 					snap.HasDaily = true
+					snap.HasQuotaData = true
 					snap.DailyBalance = *wd.Data.DailyCredits.TotalBalance
 					if snap.DailyBalance > 0 {
 						snap.DailyWindowActive = true
 					}
 				}
 				if wd.Data.MonthlyCredits.TotalBalance != nil {
+					snap.HasQuotaData = true
 					snap.MonthlyBalance = *wd.Data.MonthlyCredits.TotalBalance
 				}
 				if wd.Data.LongtermCredits.TotalBalance != nil {
+					snap.HasQuotaData = true
 					snap.LongtermBal = *wd.Data.LongtermCredits.TotalBalance
 				}
 				// Match wallet valid_to timestamps to daily (<36h) vs long-term (>35d) vs monthly buckets
@@ -382,6 +388,45 @@ func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCreden
 func nextCSTDayStart(now time.Time) time.Time {
 	local := now.In(cstZone)
 	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, cstZone).UTC()
+}
+
+func walletSnapshotExhausted(snap WalletSnapshot) bool {
+	if snap.Exceeded {
+		return true
+	}
+	if !snap.HasQuotaData {
+		return false
+	}
+	if snap.IsBiz {
+		return snap.RemainingTotal <= 0 &&
+			(snap.OrgRemaining == nil || *snap.OrgRemaining <= 0) &&
+			(snap.AddOnRemaining == nil || *snap.AddOnRemaining <= 0) &&
+			(snap.SharedRemaining == nil || *snap.SharedRemaining <= 0)
+	}
+	return snap.DailyBalance <= 0 && snap.MonthlyBalance <= 0 && snap.LongtermBal <= 0 && snap.RemainingTotal <= 0
+}
+
+func quotaExhaustedCooldownDuration(snap *WalletSnapshot, now time.Time) time.Duration {
+	if snap == nil {
+		return cooldownQuotaExhaustedTTL
+	}
+	var resetAt time.Time
+	if !snap.IsBiz && snap.DailyWindowActive && !snap.DailyResetAt.IsZero() && snap.DailyResetAt.After(now) {
+		resetAt = snap.DailyResetAt
+	} else if snap.IsBiz && !snap.EnterpriseResetAt.IsZero() && snap.EnterpriseResetAt.After(now) {
+		resetAt = snap.EnterpriseResetAt
+	}
+	if resetAt.IsZero() {
+		return cooldownQuotaExhaustedTTL
+	}
+	d := resetAt.Sub(now)
+	if d < cooldownQuotaMinTTL {
+		return cooldownQuotaMinTTL
+	}
+	if d > cooldownQuotaExhaustedTTL {
+		return cooldownQuotaExhaustedTTL
+	}
+	return d
 }
 
 func round2(v float64) float64 {
