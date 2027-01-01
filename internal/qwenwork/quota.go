@@ -201,7 +201,7 @@ func (s *Service) fetchWalletSnapshot(callbackID string, cred ResolvedCredential
 }
 
 func (s *Service) fetchWalletSnapshotOnce(callbackID string, cred ResolvedCredential, acctKey, idKey string, now time.Time) (WalletSnapshot, error) {
-	ctxResp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+accountContextPath, desktopHeadersForSite(cred.Site, cred.Token), nil)
+	ctxResp, err := s.doHTTP(callbackID, http.MethodGet, cred.Origin+accountContextPath, accountContextHeadersForSite(cred.Site, cred.Token), nil)
 	if err != nil {
 		return WalletSnapshot{}, err
 	}

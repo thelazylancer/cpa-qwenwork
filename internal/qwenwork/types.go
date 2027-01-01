@@ -32,15 +32,18 @@ const (
 	ClientIDIntl    = "cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a"
 	RedirectURIIntl = "qwenwork://"
 
-	ClientVersion  = "2.9.4"
-	ReleaseVersion = "2.9.4-26122601"
-	ClientBuild    = "26122601"
-	UserAgentApp   = "qwenwork/2.9.4"
+	ClientVersion  = "2.10.2"
+	ReleaseVersion = "2.10.2-26123102"
+	ClientBuild    = "26123102"
+	UserAgentApp   = "qoderwork/2.10.2"
 
 	IntlClientVersion  = "2.1.0"
 	IntlReleaseVersion = "2.1.0-26120204"
 	IntlClientBuild    = "26120204"
-	IntlUserAgentApp   = "qwenwork/2.1.0"
+	IntlUserAgentApp   = "qoderwork/2.1.0"
+
+	ClientPlatform = "win32"
+	ClientArch     = "x64"
 
 	MaasEngineUserAgent    = "ai-sdk/provider-utils/4.0.33 runtime/node.js/v22.14.0"
 	AnthropicVersionHeader = "2023-06-01"
@@ -67,6 +70,9 @@ type SiteProfile struct {
 	ReleaseVersion string
 	ClientBuild    string
 	UserAgentApp   string
+	ClientPlatform string
+	ClientArch     string
+	Language       string
 }
 
 var (
@@ -82,6 +88,9 @@ var (
 		ReleaseVersion: ReleaseVersion,
 		ClientBuild:    ClientBuild,
 		UserAgentApp:   UserAgentApp,
+		ClientPlatform: ClientPlatform,
+		ClientArch:     ClientArch,
+		Language:       "zh-CN",
 	}
 	SiteIntl = SiteProfile{
 		ID:             "intl",
@@ -95,6 +104,9 @@ var (
 		ReleaseVersion: IntlReleaseVersion,
 		ClientBuild:    IntlClientBuild,
 		UserAgentApp:   IntlUserAgentApp,
+		ClientPlatform: ClientPlatform,
+		ClientArch:     ClientArch,
+		Language:       "en-US",
 	}
 )
 

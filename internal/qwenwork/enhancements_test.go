@@ -13,15 +13,35 @@ import (
 
 func TestDesktopHeaders292AndMaaSFingerprint(t *testing.T) {
 	dh := desktopHeaders("t1")
-	if dh.Get("User-Agent") != "qwenwork/2.9.4" {
+	if dh.Get("User-Agent") != "qoderwork/2.10.2" {
 		t.Fatalf("unexpected desktop UA: %s", dh.Get("User-Agent"))
 	}
-	if dh.Get("X-QwenWork-Version") != "2.9.4" || dh.Get("X-QwenWork-Build") != "26122601" || dh.Get("X-QwenWork-App-Mode") != "standard" {
-		t.Fatalf("missing 2.9.4 desktop headers: %+v", dh)
+	if dh.Get("X-QwenWork-Version") != "2.10.2" || dh.Get("X-QwenWork-Release-Version") != "2.10.2-26123102" || dh.Get("X-QwenWork-Build") != "26123102" || dh.Get("X-QwenWork-App-Mode") != "standard" {
+		t.Fatalf("missing 2.10.2 desktop headers: %+v", dh)
+	}
+	if dh.Get("X-QwenWork-Platform") != "win32" || dh.Get("X-QwenWork-Arch") != "x64" {
+		t.Fatalf("expected fixed win32/x64 desktop headers, got %s/%s", dh.Get("X-QwenWork-Platform"), dh.Get("X-QwenWork-Arch"))
+	}
+	if dh.Get("X-Request-Id") == "" {
+		t.Fatalf("expected non-empty X-Request-Id")
+	}
+	if dh.Get("X-QwenWork-Language") != "" {
+		t.Fatalf("generic desktop headers must omit X-QwenWork-Language, got %q", dh.Get("X-QwenWork-Language"))
 	}
 	ih := desktopHeadersForSite(SiteIntl, "t2")
-	if ih.Get("User-Agent") != "qwenwork/2.1.0" || ih.Get("X-QwenWork-Version") != "2.1.0" || ih.Get("X-QwenWork-Build") != "26120204" || ih.Get("X-QwenWork-App-Mode") != "standard" {
+	if ih.Get("User-Agent") != "qoderwork/2.1.0" || ih.Get("X-QwenWork-Version") != "2.1.0" || ih.Get("X-QwenWork-Build") != "26120204" || ih.Get("X-QwenWork-App-Mode") != "standard" {
 		t.Fatalf("unexpected intl desktop headers: %+v", ih)
+	}
+	if ih.Get("X-QwenWork-Platform") != "win32" || ih.Get("X-QwenWork-Arch") != "x64" {
+		t.Fatalf("expected fixed win32/x64 intl headers, got %s/%s", ih.Get("X-QwenWork-Platform"), ih.Get("X-QwenWork-Arch"))
+	}
+	cnCtx := accountContextHeadersForSite(SiteCN, "t1")
+	if cnCtx.Get("X-QwenWork-Language") != "zh-CN" || cnCtx.Get("User-Agent") != "qoderwork/2.10.2" {
+		t.Fatalf("unexpected CN account-context headers: %+v", cnCtx)
+	}
+	intlCtx := accountContextHeadersForSite(SiteIntl, "t2")
+	if intlCtx.Get("X-QwenWork-Language") != "en-US" || intlCtx.Get("User-Agent") != "qoderwork/2.1.0" {
+		t.Fatalf("unexpected INTL account-context headers: %+v", intlCtx)
 	}
 
 	mh := buildMaaSHeaders(&sessionTicket{AccessToken: "sk-t2", SessionID: "sess-1"}, "seed", true, protoAnthropic)

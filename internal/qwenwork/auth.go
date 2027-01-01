@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"runtime"
 	"strings"
 	"time"
 
@@ -155,8 +154,8 @@ func desktopHeadersForSite(site SiteProfile, token string) http.Header {
 	if site.ClientVersion == "" {
 		site = SiteCN
 	}
-	platform := desktopPlatformNameFor(runtime.GOOS)
-	arch := desktopArchNameFor(runtime.GOOS, runtime.GOARCH)
+	platform := firstNonEmpty(site.ClientPlatform, ClientPlatform)
+	arch := firstNonEmpty(site.ClientArch, ClientArch)
 	h := make(http.Header)
 	h.Set("Accept", "application/json")
 	h.Set("Content-Type", "application/json")
@@ -172,6 +171,15 @@ func desktopHeadersForSite(site SiteProfile, token string) http.Header {
 	if strings.TrimSpace(token) != "" {
 		h.Set("Authorization", "Bearer "+strings.TrimSpace(token))
 	}
+	return h
+}
+
+func accountContextHeadersForSite(site SiteProfile, token string) http.Header {
+	if site.ClientVersion == "" {
+		site = SiteCN
+	}
+	h := desktopHeadersForSite(site, token)
+	h.Set("X-QwenWork-Language", firstNonEmpty(site.Language, "zh-CN"))
 	return h
 }
 
@@ -499,7 +507,7 @@ func (s *Service) fetchAccountContext(callbackID, origin, token string) parsedAc
 	if !ok {
 		site = SiteCN
 	}
-	resp, err := s.doHTTP(callbackID, http.MethodGet, origin+accountContextPath, desktopHeadersForSite(site, token), nil)
+	resp, err := s.doHTTP(callbackID, http.MethodGet, origin+accountContextPath, accountContextHeadersForSite(site, token), nil)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		return out
 	}
