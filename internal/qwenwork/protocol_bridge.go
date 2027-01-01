@@ -200,6 +200,7 @@ func prepareNativeUpstreamBody(raw map[string]any, model ModelMeta, upstreamMode
 	switch proto {
 	case protoOpenAIChat:
 		normalizeOpenAIChatDeveloperRoles(body)
+		repairOpenAIChatToolHistory(body)
 		if maxOut := modelOutputTokenLimit(model); maxOut > 0 {
 			if reqMax := positiveInt64(body["max_tokens"]); reqMax > maxOut {
 				body["max_tokens"] = maxOut
@@ -226,6 +227,7 @@ func prepareNativeUpstreamBody(raw map[string]any, model ModelMeta, upstreamMode
 			}
 		}
 		normalizeOpenAIChatToolImages(body)
+		normalizeOpenAIChatEmptyContent(body)
 	case protoAnthropic:
 		if _, ok := body["max_tokens"]; !ok {
 			maxOut := int64(8192)
@@ -263,6 +265,216 @@ func normalizeOpenAIChatDeveloperRoles(body map[string]any) {
 		}
 		if role, ok := m["role"].(string); ok && strings.EqualFold(strings.TrimSpace(role), "developer") {
 			m["role"] = "system"
+		}
+	}
+}
+
+const emptyContentPlaceholder = "(empty)"
+
+func normalizeOpenAIChatToolResultID(m map[string]any) string {
+	if !strings.EqualFold(strings.TrimSpace(asString(m["role"])), "tool") {
+		return ""
+	}
+	return firstNonEmpty(strings.TrimSpace(asString(m["tool_call_id"])), strings.TrimSpace(asString(m["toolCallId"])))
+}
+
+func isNonEmptyTurnValue(v any) bool {
+	switch t := v.(type) {
+	case nil:
+		return false
+	case string:
+		return t != ""
+	case []any:
+		return len(t) > 0
+	case map[string]any:
+		return len(t) > 0
+	case bool:
+		return t
+	default:
+		return true
+	}
+}
+
+// repairOpenAIChatToolHistory normalizes camelCase tool keys (toolCalls /
+// toolCallId) and trims unanswered tool_calls within each assistant turn,
+// keeping matched tool results adjacent to their assistant message while
+// preserving all extra fields (reasoning_content, multimodal content, etc.).
+func repairOpenAIChatToolHistory(body map[string]any) {
+	rawMsgs, ok := body["messages"].([]any)
+	if !ok || len(rawMsgs) == 0 {
+		return
+	}
+	// First normalize camelCase keys across all message entries.
+	normalized := make([]any, len(rawMsgs))
+	for i, item := range rawMsgs {
+		m, ok := item.(map[string]any)
+		if !ok {
+			normalized[i] = item
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(asString(m["role"])))
+		if role == "assistant" {
+			if rawCalls, hasCamel := m["toolCalls"]; hasCamel {
+				delete(m, "toolCalls")
+				existing, hasSnake := m["tool_calls"].([]any)
+				if !hasSnake || len(existing) == 0 {
+					if calls, isSlice := rawCalls.([]any); isSlice {
+						m["tool_calls"] = calls
+					}
+				}
+			}
+		} else if role == "tool" {
+			if rawID, hasCamel := m["toolCallId"]; hasCamel {
+				delete(m, "toolCallId")
+				if strings.TrimSpace(asString(m["tool_call_id"])) == "" {
+					if cid := strings.TrimSpace(asString(rawID)); cid != "" {
+						m["tool_call_id"] = cid
+					}
+				}
+			}
+		}
+		normalized[i] = m
+	}
+
+	out := make([]any, 0, len(normalized))
+	changed := false
+	for i := 0; i < len(normalized); {
+		m, ok := normalized[i].(map[string]any)
+		if !ok {
+			out = append(out, normalized[i])
+			i++
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(asString(m["role"])))
+		calls, hasCalls := m["tool_calls"].([]any)
+		if role != "assistant" || !hasCalls || len(calls) == 0 {
+			out = append(out, m)
+			i++
+			continue
+		}
+		i++
+		end := i
+		for end < len(normalized) {
+			next, ok := normalized[end].(map[string]any)
+			if ok && strings.EqualFold(strings.TrimSpace(asString(next["role"])), "assistant") {
+				break
+			}
+			end++
+		}
+		turn := normalized[i:end]
+		i = end
+
+		answered := make(map[string]bool)
+		for _, tm := range turn {
+			if tmMap, ok := tm.(map[string]any); ok {
+				if id := normalizeOpenAIChatToolResultID(tmMap); id != "" {
+					answered[id] = true
+				}
+			}
+		}
+		surviving := make([]any, 0, len(calls))
+		survivingIDs := make(map[string]bool)
+		for _, c := range calls {
+			cm, ok := c.(map[string]any)
+			if !ok {
+				continue
+			}
+			cid := strings.TrimSpace(asString(cm["id"]))
+			if cid != "" && answered[cid] {
+				surviving = append(surviving, c)
+				survivingIDs[cid] = true
+			}
+		}
+		if len(surviving) == len(calls) {
+			out = append(out, m)
+			out = append(out, turn...)
+			continue
+		}
+		changed = true
+		delete(m, "tool_calls")
+		if len(surviving) > 0 {
+			m["tool_calls"] = surviving
+		}
+		out = append(out, m)
+		for _, tm := range turn {
+			if tmMap, ok := tm.(map[string]any); ok && survivingIDs[normalizeOpenAIChatToolResultID(tmMap)] {
+				out = append(out, tm)
+			}
+		}
+		for _, tm := range turn {
+			tmMap, ok := tm.(map[string]any)
+			if !ok || !survivingIDs[normalizeOpenAIChatToolResultID(tmMap)] {
+				out = append(out, tm)
+			}
+		}
+	}
+	if changed {
+		body["messages"] = out
+	}
+}
+
+// normalizeOpenAIChatEmptyContent fills missing, nil, empty, or whitespace-only
+// message content for user/tool/assistant turns to avoid QwenWork upstream 400
+// ("Error in upstream response"). Non-prose assistant turns carrying tool_calls,
+// function_call, reasoning_content, reasoning, refusal, or audio use a single
+// space wire sentinel instead of "(empty)".
+func normalizeOpenAIChatEmptyContent(body map[string]any) {
+	msgs, ok := body["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return
+	}
+	for _, item := range msgs {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(asString(m["role"])))
+		if role != "user" && role != "tool" && role != "assistant" {
+			continue
+		}
+		placeholder := emptyContentPlaceholder
+		if role == "assistant" {
+			for _, key := range []string{"tool_calls", "function_call", "reasoning_content", "reasoning", "refusal", "audio"} {
+				if isNonEmptyTurnValue(m[key]) {
+					placeholder = " "
+					break
+				}
+			}
+		}
+		val, exists := m["content"]
+		if !exists || val == nil {
+			m["content"] = placeholder
+			continue
+		}
+		switch c := val.(type) {
+		case string:
+			if strings.TrimSpace(c) == "" {
+				m["content"] = placeholder
+			}
+		case []any:
+			hasMeaningful := false
+			for _, elem := range c {
+				pm, ok := elem.(map[string]any)
+				if !ok {
+					if elem != nil {
+						hasMeaningful = true
+						break
+					}
+					continue
+				}
+				ptype := strings.ToLower(strings.TrimSpace(asString(pm["type"])))
+				if ptype != "" && ptype != "text" {
+					hasMeaningful = true
+					break
+				}
+				if strings.TrimSpace(asString(pm["text"])) != "" {
+					hasMeaningful = true
+					break
+				}
+			}
+			if !hasMeaningful {
+				m["content"] = placeholder
+			}
 		}
 	}
 }
